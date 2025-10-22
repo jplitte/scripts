@@ -1,0 +1,106 @@
+# ===========================
+# illumina_spatial_full.yml
+# Unified AnnData → CSV → Parquet
+# No input paths in YAML (passed at runtime)
+# ===========================
+
+# output_dir is optional; export/migration paths below can be relative to CWD
+output_dir: "./out"
+
+exports:
+  obs:
+    columns:
+      ["Total count", "Expressed genes", "Lib size", "Leiden", "UMAP1", "UMAP2"]
+    id_header: "cell_id"
+    out_csv: "out/obs.csv"
+    out_parquet: "out/obs.parquet"
+
+  var:
+    columns: ["gene_ids", "feature_types"]
+    id_header: "gene_id"
+    out_csv: "out/var.csv"
+    out_parquet: "out/var.parquet"
+
+  obsm:
+    - key: "spatial"
+      axis: "obs"
+      col_prefix: "spatial"
+      id_header: "cell_id"
+      out_csv: "out/obsm_spatial.csv"
+      out_parquet: "out/spatial.parquet"
+
+  X:
+    enabled: false # true to export expression matrix
+    fmt: "mtx"
+    out: "out/X.mtx"
+    include_ids: false
+
+migration:
+  backend: pandas # or dask
+  env: spatial
+
+  datasets:
+    - name: obs
+      input:
+        # path: (omitted — injected at runtime from exports.obs.out_csv)
+        format: "csv"
+        record_path: ""
+      mapping:
+        - name: cell_id
+          path: cell_id
+        - name: "Total count"
+          path: "Total count"
+          transforms: ["float"]
+        - name: "Expressed genes"
+          path: "Expressed genes"
+          transforms: ["int"]
+        - name: "Lib size"
+          path: "Lib size"
+          transforms: ["float"]
+        - name: "Leiden"
+          path: Leiden
+          transforms: ["str"]
+        - name: "UMAP1"
+          path: UMAP1
+          transforms: ["float"]
+        - name: "UMAP2"
+          path: UMAP2
+          transforms: ["float"]
+      output:
+        format: parquet
+        path: "out/obs.parquet"
+
+    - name: var
+      input:
+        format: "csv"
+        record_path: ""
+      mapping:
+        - name: gene_id
+          path: gene_id
+          transforms: ["str"]
+        - name: gene_ids
+          path: gene_ids
+          transforms: ["str"]
+        - name: feature_types
+          path: feature_types
+          transforms: ["str"]
+      output:
+        format: parquet
+        path: "out/var.parquet"
+
+    - name: spatial
+      input:
+        format: "csv"
+        record_path: ""
+      mapping:
+        - name: cell_id
+          path: cell_id
+        - name: spatial_0
+          path: spatial_0
+          transforms: ["float"]
+        - name: spatial_1
+          path: spatial_1
+          transforms: ["float"]
+      output:
+        format: parquet
+        path: "out/spatial.parquet"
