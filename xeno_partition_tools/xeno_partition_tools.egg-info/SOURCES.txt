@@ -1,0 +1,10 @@
+pyproject.toml
+cli/deg_dual_by_cluster.py
+cli/h5da_to_tall_parquet.py
+cli/run_pipeline.py
+xeno_partition_tools.egg-info/PKG-INFO
+xeno_partition_tools.egg-info/SOURCES.txt
+xeno_partition_tools.egg-info/dependency_links.txt
+xeno_partition_tools.egg-info/entry_points.txt
+xeno_partition_tools.egg-info/requires.txt
+xeno_partition_tools.egg-info/top_level.txt

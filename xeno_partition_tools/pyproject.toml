@@ -1,8 +1,8 @@
 [project]
-name = "xeno_parition_tools"
+name = "xeno_partition_tools"
 version = "0.1.0"
 description = "Modular tools for dual-species (human/pig) single-cell & spatial analysis."
-authors = [{name="Your Name"}]
+authors = [{name="Justin Little"}]
 requires-python = ">=3.9"
 dependencies = [
   "numpy",
@@ -16,9 +16,9 @@ dependencies = [
 ]
 
 [project.scripts]
-xpt-h5ad-to-tall = "xeno_parition_tools.cli.h5ad_to_tall_parquet:main"
-xpt-run-pipeline = "xeno_parition_tools.cli.run_pipeline:main"
-xpt-deg-dual-by-cluster = "xeno_parition_tools.cli.deg_dual_by_cluster:main"
+xpt-h5ad-to-tall = "xeno_partition_tools.cli.h5ad_to_tall_parquet:main"
+xpt-run-pipeline = "xeno_partition_tools.cli.run_pipeline:main"
+xpt-deg-dual-by-cluster = "xeno_partition_tools.cli.deg_dual_by_cluster:main"
 
 [build-system]
 requires = ["setuptools", "wheel"]

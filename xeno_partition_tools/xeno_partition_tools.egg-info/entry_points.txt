@@ -1,0 +1,4 @@
+[console_scripts]
+xpt-deg-dual-by-cluster = xeno_partition_tools.cli.deg_dual_by_cluster:main
+xpt-h5ad-to-tall = xeno_partition_tools.cli.h5ad_to_tall_parquet:main
+xpt-run-pipeline = xeno_partition_tools.cli.run_pipeline:main
