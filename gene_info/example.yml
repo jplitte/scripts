@@ -1,0 +1,48 @@
+# project.yml
+project: "xeno-hu-pig-kidney"
+
+paths:
+  cache_dir: "./out/cache" # where downloaded/cached JSON/TSV live
+  resources_dir: "./out/resources" # unified markers, etc.
+
+sources:
+  markers:
+    - name: CellMarker
+    - name: PanglaoDB
+    - name: HPA_single_cell
+  ncRNA:
+    - name: RNAcentral
+  gene_meta:
+    - name: Ensembl
+    - name: NCBI
+  pathways:
+    - name: Reactome
+      params:
+        include_species: ["Homo sapiens"] # optional override for this project
+    - name: GO
+
+species:
+  # prefixes to recognize Ensembl IDs
+  human_prefix: "ENSG"
+  pig_prefix: "ENSSSCG"
+  # optional synonyms for textual species names
+  aliases:
+    human: ["human", "Homo sapiens", "homo_sapiens"]
+    pig: ["pig", "Sus scrofa", "sus_scrofa"]
+
+tissues:
+  target_tissues: ["liver", "kidney", "heart", "lung"]
+
+classification:
+  # optional: override or extend broad categories
+  overrides:
+    "GGTA1": "xeno_antigen_glycobiology"
+    "CMAH": "xeno_antigen_glycobiology"
+
+runtime:
+  concurrency:
+    ensembl: 5
+    hpa: 3
+    workers: 8
+  timeouts:
+    http: 30
