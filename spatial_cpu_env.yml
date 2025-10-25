@@ -1,0 +1,117 @@
+name: spatial
+channels:
+  - pytorch
+  - conda-forge
+  - defaults
+
+dependencies:
+  # Core Python
+  - python=3.11
+  - pip
+
+  # Core scientific stack
+  - numpy
+  - scipy
+  - pandas
+  - scikit-learn
+  - numba
+  - numexpr
+  - statsmodels
+  - h5py
+
+  # Visualization / Notebooks
+  - matplotlib-base
+  - seaborn
+  - jupyterlab
+  - ipykernel
+  - tqdm
+  - rich
+  - pillow
+  - tifffile
+  - plotly
+
+  # Scanpy ecosystem
+  - anndata
+  - scanpy
+  - umap-learn
+  - louvain
+  - leidenalg
+
+  # Spatial omics ecosystem
+  - squidpy
+  - spatialdata
+  - datashader
+  - colorcet
+  - spatial-image
+  - multiscale-spatial-image
+  - ome-zarr
+  - zarr
+
+  # Data engines / IO
+  - pyarrow
+  - duckdb
+  - s3fs
+  - fsspec
+  - fastparquet
+  - openpyxl
+  - xlsxwriter
+
+  # Dask
+  - dask
+  - dask-image
+  - scikit-image # needed by many dask-image ops
+
+  # Geospatial
+  - geopandas
+  - shapely
+  - pyproj
+  - pyogrio
+
+  # Optional dataframe speedups
+  - polars
+
+  # DL stack (CPU)
+  - pytorch=2.2
+  - cpuonly
+  - pytorch-lightning>=2.1,<2.3
+  - scvi-tools # moved here from pip to avoid torch conflicts
+
+  # FFT acceleration (CPU)
+  - pyfftw
+
+  # Optional R bridge for SpotClean, etc. (remove if not needed)
+  - r-base
+  - rpy2
+
+  # Utilities
+  - requests
+  - packaging
+  - pyyaml
+  - hydra-core
+  - typer
+  - networkx
+  - igraph
+
+  # Dev / Testing
+  - pytest
+  - black
+  - ruff
+  - mypy
+
+  - pip:
+      - scvi-tools>=1.2
+      - annsql
+      - asciitree
+      - memory-profiler
+      - xarray
+      - xarray-dataclass
+      - xarray-schema
+      - notebook
+      - tabulate
+      # add later, only if needed:
+      # - scanorama
+      # - fastcluster
+      # - harmonypy
+      # - celltypist
+      # - torchinfo
+      # - validators

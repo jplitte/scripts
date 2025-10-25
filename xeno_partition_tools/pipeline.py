@@ -1,6 +1,11 @@
-from .io import AnnDataLoader, TallParquetWriter
-# ... rest unchanged ...
+from __future__ import annotations
 
+from .io import AnnDataLoader, TallParquetWriter
+from xeno_partition_tools.config import PipelineConfig  # absolute import avoids relative-import issues
+
+class DualSpeciesPipeline:
+    def __init__(self, cfg: PipelineConfig):
+        ...
 
 class DualSpeciesPipeline:
     def __init__(self, cfg: PipelineConfig):

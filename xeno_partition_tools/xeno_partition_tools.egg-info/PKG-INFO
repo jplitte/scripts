@@ -2,7 +2,7 @@ Metadata-Version: 2.4
 Name: xeno_partition_tools
 Version: 0.1.0
 Summary: Modular tools for dual-species (human/pig) single-cell & spatial analysis.
-Author: Your Name
+Author: Justin Little
 Requires-Python: >=3.9
 Requires-Dist: numpy
 Requires-Dist: pandas
