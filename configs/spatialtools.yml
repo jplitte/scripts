@@ -1,0 +1,69 @@
+paths:
+  # Base dirs; on WSL, Windows-style paths are converted to /mnt/<drive>/...
+  data_dir: /mnt/c/Users/jpl263/data/illumina/CXKLTD/CXKLTD01_2ndRUN_2025July/CL01/
+  refs_dir: /mnt/c/Users/jpl263/data/refs
+  # Optional: explicitly choose an output directory; otherwise an analysis_<timestamp>
+  # folder is created next to the input file.
+  out_dir: null
+  # Optional suffix for the analysis_<timestamp> folder name
+  analysis_tag: null
+
+species:
+  # Path to the categories/species config
+  config: /mnt/c/Users/jpl263/data/refs/species.yml
+
+analytics:
+  # Default categories for scatter plots
+  x_cat: pig
+  y_cat: human
+  # Plot detected gene counts instead of UMIs
+  use_genes: true
+  # Use log10(value+1) scale for axes
+  log10: true
+
+outputs:
+  # Whether to write an annotated copy of the h5ad with species & per-cell metrics
+  write_annotated_h5ad: true
+
+tall_export:
+  batch_nnz: 5000000
+  partition_by: null
+
+celltyping:
+  # Base directory where cell-typing references live. Each category (e.g., species)
+  # has its own subfolder under this base.
+  base_dir: /mnt/c/Users/jpl263/data/refs/cell_typing
+
+  # Which category/species to use for typing by default (maps to a subfolder name)
+  active_category: human
+
+  # Category-specific reference selection rules. If include/exclude are both empty,
+  # the default is:
+  #   - if a combined_file is present, use it; otherwise
+  #   - recursively ingest all *.tsv files under the category folder (and subfolders)
+  categories:
+    - name: human
+      # If present, this combined marker atlas will be preferred over individual TSVs.
+      # Expected columns (Parquet):
+      #   gene_symbol (str), cell_type_norm (str), species (str), weight (float, optional)
+      combined_file: human_only_references.parquet
+      # Optionally constrain to specific files or subdirectories (relative to the category folder)
+      include: []
+      exclude: []
+    - name: pig
+      combined_file: null
+      include: []
+      exclude: []
+
+  # TSV schema (when reading individual files). Files are combined across the selection
+  # into a single long markers table for the target category.
+  tsv_schema:
+    required:
+      - gene_symbol   # string gene symbol
+      - cell_type_norm  # normalized cell-type label
+      - species       # e.g., human, pig
+    optional:
+      weight: 1.0     # numeric weight per gene (default 1.0 if missing)
+      source: null    # free-text provenance or dataset name
+      tissue: null    # optional tissue label
+      reference: null # optional reference or citation

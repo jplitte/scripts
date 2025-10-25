@@ -1,0 +1,19 @@
+name: spatial
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.11
+  - pip
+  - numpy
+  - pandas
+  - scipy
+  - scanpy>=1.9
+  - anndata
+  - pyarrow>=14
+  - matplotlib
+  - tqdm
+  - pip:
+      - duckdb
+      - pyyaml
+      # Optional: AnnSQL (if available)
+      # - AnnSQL

@@ -1,0 +1,2 @@
+"""CLI namespace for analytics."""
+

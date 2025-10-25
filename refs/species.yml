@@ -1,0 +1,11 @@
+categories:
+  - name: human
+    token_patterns: ["ENSG", "ENST", "ENSP", "GRCh", "NM_", "NR_"]
+    symbol_patterns: ["ENSG", "NM_", "NR_"]
+  - name: pig
+    token_patterns: ["ENSSSC", "Sscrofa", "SSC", "LOC[0-9]+"]
+    symbol_patterns: ["ENSSSC", "SSC", "LOC[0-9]+"]
+prefer: genome  # or 'ensembl'
+thresholds:
+  min_counts_per_category: 10
+  dominant_frac: 0.9
