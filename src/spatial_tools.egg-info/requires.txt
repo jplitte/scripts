@@ -1,0 +1,11 @@
+numpy
+pandas
+scipy
+scanpy>=1.9
+anndata
+pyarrow>=14
+matplotlib
+tqdm
+
+[reports]
+PyPDF2>=3

@@ -56,6 +56,7 @@ def main() -> None:
         type=Path,
         help="YAML config to locate cell-typing references",
     )
+    ap.add_argument("--debug", action="store_true", help="Verbose debug logging of typing steps")
     # Labeling strategy and speed-ups
     ap.add_argument(
         "--engine",
