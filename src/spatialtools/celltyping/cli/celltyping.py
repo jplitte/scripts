@@ -12,8 +12,9 @@ new output .h5ad.
 import argparse
 from pathlib import Path
 import os
-from typing import List
+from typing import List, Tuple, Optional
 import scanpy as sc
+import numpy as np
 
 from spatialtools.celltyping.gene_info_adapter import run_celltyping_with_gene_info
 from spatialtools.common.paths import normalize_path
@@ -24,20 +25,103 @@ import pandas as pd
 def main() -> None:
     ap = argparse.ArgumentParser(description="Cell typing via gene_info markers")
     ap.add_argument("--h5ad", required=True, type=Path)
-    ap.add_argument("--markers", default=None, type=Path, help="Optional explicit markers file (Parquet/CSV/TSV)")
-    ap.add_argument("--category", default=None, help="Override category/species name to use from config")
-    ap.add_argument("--species", default=None, help="Species label to pass to classifier (defaults to category)")
+    ap.add_argument(
+        "--markers",
+        default=None,
+        type=Path,
+        help="Optional explicit markers file (Parquet/CSV/TSV)",
+    )
+    ap.add_argument(
+        "--category",
+        default=None,
+        help="Override category/species name to use from config",
+    )
+    ap.add_argument(
+        "--species",
+        default=None,
+        help="Species label to pass to classifier (defaults to category)",
+    )
     ap.add_argument("--n-top-markers", type=int, default=50)
     ap.add_argument("--compute-scores", action="store_true")
     ap.add_argument("--out-h5ad", default=None, type=Path)
-    ap.add_argument("--export-markers-parquet", default=None, type=Path, help="If set, write the resolved markers to this Parquet file as a combined atlas")
-    ap.add_argument("--config", default=None, type=Path, help="YAML config to locate cell-typing references")
+    ap.add_argument(
+        "--export-markers-parquet",
+        default=None,
+        type=Path,
+        help="If set, write the resolved markers to this Parquet file as a combined atlas",
+    )
+    ap.add_argument(
+        "--config",
+        default=None,
+        type=Path,
+        help="YAML config to locate cell-typing references",
+    )
+    # Labeling strategy and speed-ups
+    ap.add_argument(
+        "--engine",
+        default="scanpy",
+        choices=["scanpy", "gene_info"],
+        help="Typing engine to use for cluster mode (default: scanpy)",
+    )
+    ap.add_argument(
+        "--label-mode",
+        default="cluster",
+        choices=["cluster", "cell", "none", "external"],
+        help="How to assign labels: cluster (default), per-cell only (cell/none), or external (e.g., CellTypist)",
+    )
+    ap.add_argument(
+        "--cluster-key",
+        default=None,
+        help="Use this obs column as an existing cluster key (e.g., 'leiden')",
+    )
+    ap.add_argument(
+        "--clusters-from",
+        default=None,
+        type=Path,
+        help="Path to H5AD or CSV with cluster assignments to import",
+    )
+    ap.add_argument(
+        "--neighbors-from-h5ad",
+        default=None,
+        type=Path,
+        help="Path to H5AD that contains precomputed neighbors graphs to reuse",
+    )
+    # External engines
+    ap.add_argument(
+        "--external-engine",
+        default=None,
+        choices=["celltypist"],
+        help="External typing engine to use when --label-mode=external",
+    )
+    ap.add_argument(
+        "--celltypist-model",
+        default=None,
+        type=Path,
+        help="Path to CellTypist model if using external engine",
+    )
+    # Wide-table marker parsing controls
+    ap.add_argument(
+        "--wide-top-k",
+        type=int,
+        default=50,
+        help="When parsing wide TSVs (genes x cell_types), take top-K genes per cell_type column",
+    )
+    ap.add_argument(
+        "--wide-min-value",
+        type=float,
+        default=None,
+        help="Optional minimum value threshold to include a gene as a marker in wide TSVs",
+    )
     args = ap.parse_args()
 
     # Resolve config and category
     cfg = resolve_paths(load_config(args.config)) if args.config else {}
-    category = args.category or cfg_value(cfg, "celltyping.active_category", None) or "human"
+    category = (
+        args.category or cfg_value(cfg, "celltyping.active_category", None) or "human"
+    )
     species = args.species or category
+    if args.debug:
+        print(f"[st-celltyping][dbg] category={category} species={species}")
 
     # Resolve markers
     markers_df = None
@@ -46,9 +130,13 @@ def main() -> None:
         markers_path = normalize_path(args.markers)
     else:
         # Use config-driven selection
-        base_dir = normalize_path(cfg_value(cfg, "celltyping.base_dir", "/mnt/c/Users/jpl263/data/refs/cell_typing"))
+        base_dir = normalize_path(
+            cfg_value(
+                cfg, "celltyping.base_dir", "/mnt/c/Users/jpl263/data/refs/cell_typing"
+            )
+        )
         cat_rules = None
-        for item in (cfg_value(cfg, "celltyping.categories", []) or []):
+        for item in cfg_value(cfg, "celltyping.categories", []) or []:
             try:
                 if str(item.get("name")) == str(category):
                     cat_rules = item
@@ -69,29 +157,51 @@ def main() -> None:
             # Collect TSV files with include/exclude rules
             include = (cat_rules.get("include") if cat_rules else None) or []
             exclude = (cat_rules.get("exclude") if cat_rules else None) or []
-            candidates: List[Path] = []
-            if include:
-                for inc in include:
-                    p = normalize_path(cat_dir / inc)
-                    if p.is_dir():
-                        candidates.extend(list(p.rglob("*.tsv")))
-                    elif p.is_file() and p.suffix.lower() == ".tsv":
-                        candidates.append(p)
-                    else:
-                        # glob relative pattern
-                        candidates.extend(list((cat_dir).rglob(str(inc))))
-            else:
-                candidates = list(cat_dir.rglob("*.tsv"))
+
+            def _gather_tsvs(root: Path, patterns: List[str]) -> List[Path]:
+                out: List[Path] = []
+                if not patterns:
+                    out = list(root.rglob("*.tsv"))
+                else:
+                    for inc in patterns:
+                        p = normalize_path(root / inc)
+                        if p.exists() and p.is_dir():
+                            out.extend(list(p.rglob("*.tsv")))
+                        elif p.exists() and p.is_file() and p.suffix.lower() == ".tsv":
+                            out.append(p)
+                        else:
+                            # treat as glob relative to root (could match files or dirs)
+                            out.extend(
+                                [
+                                    x
+                                    for x in root.rglob(inc)
+                                    if x.suffix.lower() == ".tsv" and x.is_file()
+                                ]
+                            )
+                # Filter to files only; avoid directories that happen to end with .tsv
+                out = [q for q in out if q.is_file() and q.suffix.lower() == ".tsv"]
+                # Dedupe while preserving order
+                seen = set()
+                uniq: List[Path] = []
+                for q in out:
+                    if q not in seen:
+                        uniq.append(q)
+                        seen.add(q)
+                return uniq
+
+            candidates: List[Path] = _gather_tsvs(cat_dir, include)
             # Apply exclude filters (substring match or explicit path)
             excl_norm = [str(normalize_path(cat_dir / e)) for e in exclude]
             files: List[Path] = []
             for p in candidates:
-                sp = str(p)
-                if any(x in sp for x in exclude) or sp in excl_norm:
+                spath = str(p)
+                if any(x in spath for x in exclude) or spath in excl_norm:
                     continue
                 files.append(p)
             if not files and combined:
-                raise SystemExit(f"[st-celltyping] No TSVs found under {cat_dir} and combined_file not found: {combined}")
+                raise SystemExit(
+                    f"[st-celltyping] No TSVs found under {cat_dir} and combined_file not found: {combined}"
+                )
             # Load TSVs and merge
             frames = []
             for f in files:
@@ -106,22 +216,157 @@ def main() -> None:
                 if combined_path.exists():
                     markers_path = combined_path
                 else:
-                    raise SystemExit(f"[st-celltyping] No valid markers found for category '{category}'")
+                    raise SystemExit(
+                        f"[st-celltyping] No valid markers found for category '{category}'"
+                    )
             elif frames:
-                markers_df = pd.concat(frames, ignore_index=True)
-                # Ensure schema
-                if "species" not in markers_df.columns:
-                    markers_df["species"] = str(category)
-                if "weight" not in markers_df.columns:
-                    markers_df["weight"] = 1.0
-                for col in ("gene_symbol", "cell_type_norm", "species"):
-                    if col not in markers_df.columns:
-                        raise SystemExit(f"[st-celltyping] missing required column in TSV markers: {col}")
-                # Normalize dtypes
-                markers_df["gene_symbol"] = markers_df["gene_symbol"].astype(str)
-                markers_df["cell_type_norm"] = markers_df["cell_type_norm"].astype(str)
-                markers_df["species"] = markers_df["species"].astype(str)
-                markers_df["weight"] = markers_df["weight"].astype(float)
+                raw_df = pd.concat(frames, ignore_index=True)
+                # Normalize/standardize marker columns robustly
+                import re
+
+                def _norm(s: str) -> str:
+                    # normalize names: lowercase, non-alnum -> underscore, dedupe underscores
+                    s2 = re.sub(r"[^0-9a-zA-Z]+", "_", s.lower()).strip("_")
+                    s2 = re.sub(r"__+", "_", s2)
+                    return s2
+
+                def _standardize_markers(
+                    df: pd.DataFrame, default_species: str
+                ) -> pd.DataFrame:
+                    cols = {_norm(c): c for c in df.columns}
+                    # gene_symbol candidates
+                    gene_candidates = [
+                        "gene_symbol",
+                        "symbol",
+                        "gene",
+                        "gene_name",
+                        "hgnc_symbol",
+                        "geneid",
+                        "gene_id",
+                        "ensembl_gene_id",
+                        "ensgid",
+                        "enstid",
+                    ]
+                    ct_candidates = [
+                        "cell_type_norm",
+                        "cell_type",
+                        "celltype",
+                        "cell_type_display",
+                        "celltype_norm",
+                        "ct",
+                    ]
+                    sp_candidates = ["species", "organism"]
+                    wt_candidates = ["weight", "score", "marker_weight"]
+
+                    gene_col = next(
+                        (cols[c] for c in gene_candidates if c in cols), None
+                    )
+                    ct_col = next((cols[c] for c in ct_candidates if c in cols), None)
+                    sp_col = next((cols[c] for c in sp_candidates if c in cols), None)
+                    wt_col = next((cols[c] for c in wt_candidates if c in cols), None)
+
+                    if gene_col is None or ct_col is None:
+                        return pd.DataFrame(
+                            columns=["_NO_MARKERS_"]
+                        )  # signal to try wide parsing
+
+                    out = pd.DataFrame(
+                        {
+                            "gene_symbol": df[gene_col].astype(str),
+                            "cell_type_norm": df[ct_col].astype(str),
+                            "species": (
+                                df[sp_col].astype(str) if sp_col else default_species
+                            ),
+                        }
+                    )
+                    if wt_col:
+                        out["weight"] = (
+                            pd.to_numeric(df[wt_col], errors="coerce")
+                            .fillna(1.0)
+                            .astype(float)
+                        )
+                    else:
+                        out["weight"] = 1.0
+                    return out
+
+                std = _standardize_markers(raw_df, str(category))
+                if "_NO_MARKERS_" in std.columns:
+                    # Attempt wide-table parsing: treat df as genes x cell_types matrix
+                    id_candidates = [
+                        "gene_symbol",
+                        "gene",
+                        "gene_name",
+                        "hgnc_symbol",
+                        "ensembl_gene_id",
+                        "ensgid",
+                        "gene_id",
+                    ]
+                    cols_norm = {_norm(c): c for c in raw_df.columns}
+                    id_col = next(
+                        (cols_norm[c] for c in id_candidates if c in cols_norm), None
+                    )
+                    if id_col is None:
+                        print(
+                            f"[st-celltyping] WARN: wide TSV detected but no gene id/symbol column found. Columns: {list(raw_df.columns)[:8]}..."
+                        )
+                        std = pd.DataFrame()
+                    else:
+                        val_cols = [
+                            c
+                            for c in raw_df.columns
+                            if c != id_col
+                            and c.lower()
+                            not in ("species", "organism", "human_orthologs")
+                        ]
+                        # assemble long markers by top-K per column or threshold
+                        long_rows = []
+                        top_k = int(max(1, args.wide_top_k))
+                        min_val = args.wide_min_value
+                        for vc in val_cols:
+                            series = pd.to_numeric(raw_df[vc], errors="coerce")
+                            if min_val is not None:
+                                mask = series.fillna(0) >= float(min_val)
+                                genes = raw_df.loc[mask, id_col].astype(str).tolist()
+                            else:
+                                # take top-K values
+                                svals = series.fillna(-1e30).to_numpy()
+                                if svals.size == 0:
+                                    continue
+                                k = min(top_k, svals.size)
+                                idx = np.argpartition(svals, -k)[-k:]
+                                genes = raw_df.iloc[idx][id_col].astype(str).tolist()
+                            # Clean the column name to a concise cell_type
+                            ct_name = str(vc).split(".")[0].strip()
+                            for g in genes:
+                                long_rows.append(
+                                    {
+                                        "gene_symbol": g,
+                                        "cell_type_norm": ct_name,
+                                        "species": str(category),
+                                        "weight": 1.0,
+                                    }
+                                )
+                        std = pd.DataFrame(long_rows)
+                else:
+                    # Drop empties from skipped files
+                    std = std.dropna(subset=["gene_symbol", "cell_type_norm"])  # type: ignore[arg-type]
+                if std.empty and combined is None and markers_path is None:
+                    raise SystemExit(
+                        f"[st-celltyping] No usable markers after parsing TSVs under {cat_dir}. Provide a combined_file or adjust include/exclude."
+                    )
+                markers_df = std
+    # Debug markers summary
+    if args.debug:
+        if markers_df is not None and not markers_df.empty:
+            try:
+                n_ct = markers_df["cell_type_norm"].nunique()
+            except Exception:
+                n_ct = "?"
+            print(f"[st-celltyping][dbg] resolved markers_df shape={markers_df.shape} unique_ct={n_ct}")
+        elif markers_path is not None:
+            print(f"[st-celltyping][dbg] using markers_path={markers_path}")
+        else:
+            print("[st-celltyping][dbg] WARN: no markers resolved")
 
     # Optionally export markers selection to Parquet for reuse
     if args.export_markers_parquet is not None:
@@ -144,14 +389,258 @@ def main() -> None:
         print(f"[st-celltyping] exported markers to {export_path}")
 
     adata = sc.read_h5ad(str(normalize_path(args.h5ad)), backed=None)
-    adata = run_celltyping_with_gene_info(
-        adata,
-        markers_path=markers_path,
-        markers_df=markers_df,
-        species=species,
-        n_top_markers=args.n_top_markers,
-        compute_scores=args.compute_scores,
-    )
+    if args.debug:
+        print(f"[st-celltyping][dbg] adata shape: {adata.n_obs} cells x {adata.n_vars} genes")
+    # Optionally import neighbors (precomputed) for faster Leiden
+    if args.neighbors_from_h5ad:
+        try:
+            src = sc.read_h5ad(
+                str(normalize_path(args.neighbors_from_h5ad)), backed="r"
+            )
+            if "neighbors" in src.uns and "connectivities" in src.obsp:
+                adata.uns["neighbors"] = src.uns["neighbors"]
+                adata.obsp["connectivities"] = src.obsp["connectivities"]
+                if "distances" in src.obsp:
+                    adata.obsp["distances"] = src.obsp["distances"]
+                print(
+                    "[st-celltyping] Reused precomputed neighbors from --neighbors-from-h5ad"
+                )
+        except Exception as e:
+            print(
+                f"[st-celltyping] WARN: failed to import neighbors from {args.neighbors_from_h5ad}: {e}"
+            )
+    # Optionally import clusters from H5AD/CSV
+    imported_cluster_key = None
+    if args.clusters_from:
+        p = normalize_path(args.clusters_from)
+        try:
+            if p.suffix.lower() == ".h5ad":
+                src = sc.read_h5ad(str(p), backed="r")
+                cand = [args.cluster_key] if args.cluster_key else []
+                cand += ["leiden", "louvain", "cluster"]
+                imported_cluster_key = next(
+                    (k for k in cand if k and k in src.obs), None
+                )
+                if imported_cluster_key:
+                    adata.obs[imported_cluster_key] = src.obs.reindex(
+                        adata.obs_names.astype(str)
+                    )[imported_cluster_key]
+                    print(
+                        f"[st-celltyping] Imported clusters '{imported_cluster_key}' from {p}"
+                    )
+            else:
+                import pandas as _pd
+
+                dfc = _pd.read_csv(p)
+                cols = {c.lower(): c for c in dfc.columns}
+                cell_col = cols.get("cell_id", list(dfc.columns)[0])
+                ckey = (
+                    args.cluster_key
+                    or cols.get("leiden")
+                    or cols.get("louvain")
+                    or cols.get("cluster")
+                    or list(dfc.columns)[1]
+                )
+                m = dfc.set_index(dfc[cell_col].astype(str))[ckey]
+                adata.obs[ckey] = m.reindex(adata.obs_names.astype(str))
+                imported_cluster_key = ckey
+                print(f"[st-celltyping] Imported clusters '{ckey}' from CSV {p}")
+        except Exception as e:
+            print(f"[st-celltyping] WARN: failed to import clusters from {p}: {e}")
+
+    # Try gene_info engine first; if unavailable, fall back to pure-Scanpy scoring
+    def _score_with_scanpy(adata, assign_clusters: bool = True):
+        import scanpy as sc
+        import numpy as np
+
+        # Build marker sets dict from markers_df or markers_path
+        mdf = None
+        if markers_df is not None:
+            mdf = markers_df.copy()
+        elif markers_path is not None:
+            mp = str(markers_path)
+            if mp.lower().endswith(".parquet"):
+                mdf = pd.read_parquet(markers_path)
+            elif mp.lower().endswith(".csv"):
+                mdf = pd.read_csv(markers_path)
+            else:
+                mdf = pd.read_csv(markers_path, sep="\t")
+        if mdf is None or mdf.empty:
+            raise SystemExit(
+                "[st-celltyping] No marker data available for Scanpy fallback"
+            )
+
+        # Filter to requested species if column exists
+        if "species" in mdf.columns:
+            mdf = mdf[
+                mdf["species"].astype(str).str.lower() == str(species).lower()
+            ].copy()
+        # Build map: key = cell_type_norm, value = list of gene symbols
+        if "gene_symbol" not in mdf.columns or "cell_type_norm" not in mdf.columns:
+            raise SystemExit(
+                "[st-celltyping] Markers missing required columns for Scanpy fallback"
+            )
+        marker_sets = {
+            ct: sub["gene_symbol"].astype(str).tolist()
+            for ct, sub in mdf.groupby("cell_type_norm")
+        }
+        if args.debug:
+            print(f"[st-celltyping][dbg] marker_sets={len(marker_sets)}")
+        # Resolve symbols present in adata
+        syms = (
+            adata.var["gene_symbol"].astype(str).values
+            if "gene_symbol" in adata.var.columns
+            else adata.var_names.astype(str).values
+        )
+        sym_index = pd.Index(syms)
+        score_names: list[str] = []
+        score_arrays: list[np.ndarray] = []
+        zero_sets = 0
+        for ct, genes in marker_sets.items():
+            genes_present = sym_index.intersection(
+                pd.Index([str(g) for g in genes])
+            ).tolist()
+            score_names.append(str(ct))
+            if not genes_present:
+                # keep zeros without touching adata.obs
+                score_arrays.append(np.zeros((adata.n_obs,), dtype=float))
+                zero_sets += 1
+                continue
+            tmp_col = f"sc_tmp__{hash(ct) & 0xFFFF:x}"
+            sc.tl.score_genes(
+                adata, gene_list=genes_present, score_name=tmp_col, use_raw=False
+            )
+            # capture values then remove the temp column to limit fragmentation
+            vals = adata.obs[tmp_col].to_numpy(dtype=float, copy=True)
+            score_arrays.append(vals)
+            try:
+                del adata.obs[tmp_col]
+            except Exception:
+                pass
+        # Assemble matrix once
+        import pandas as _pd
+
+        scores_df = _pd.DataFrame(
+            np.column_stack(score_arrays),
+            index=adata.obs_names.astype(str),
+            columns=score_names,
+        )
+        adata.obsm["ct_scores"] = scores_df.to_numpy(dtype=float)
+        adata.uns["ct_scores_cols"] = score_names
+        # Per-cell best label for debug/inspection
+        try:
+            best = scores_df.idxmax(axis=1).astype(str)
+            adata.obs["cell_label"] = best
+            if args.debug:
+                print(f"[st-celltyping][dbg] ct_scores shape={adata.obsm['ct_scores'].shape} zero_sets={zero_sets}")
+                print("[st-celltyping][dbg] top cell_label counts:")
+                print(adata.obs["cell_label"].value_counts().head(10))
+        except Exception as e:
+            if args.debug:
+                print(f"[st-celltyping][dbg] WARN: per-cell label assignment failed: {e}")
+
+        if assign_clusters:
+            # Assign cluster labels by highest mean score per cluster
+            # Ensure clustering key exists
+            key = None
+            for k in ("leiden", "louvain", "cluster"):
+                if k in adata.obs:
+                    key = k
+                    break
+            if key is None:
+                # Prefer existing neighbors if present
+                if "neighbors" not in adata.uns:
+                    # Choose PCA solver based on sparsity to avoid warnings and slow densification
+                    try:
+                        import scipy.sparse as _sp
+
+                        is_sparse = _sp.issparse(adata.X)
+                    except Exception:
+                        is_sparse = False
+                    solver = "arpack" if is_sparse else "randomized"
+                    sc.pp.pca(adata, n_comps=min(50, adata.n_vars), svd_solver=solver)
+                    sc.pp.neighbors(adata, n_neighbors=15, n_pcs=min(50, adata.n_vars))
+                try:
+                    sc.tl.leiden(
+                        adata,
+                        key_added="leiden",
+                        resolution=1.0,
+                        flavor="igraph",
+                        n_iterations=2,
+                        directed=False,
+                    )
+                except Exception:
+                    sc.tl.leiden(adata, key_added="leiden", resolution=1.0)
+                key = "leiden"
+            if args.debug:
+                ncl = adata.obs[key].astype(str).nunique()
+                print(f"[st-celltyping][dbg] using clusters key={key} n_clusters={ncl}")
+            scores_df.index = adata.obs_names.astype(str)
+            adata.obs[key] = adata.obs[key].astype(str)
+            clabels = {}
+            # Use integer positions for robustness
+            name_index = adata.obs_names.astype(str)
+            for cl, idx_labels in adata.obs.groupby(key).groups.items():
+                pos = name_index.get_indexer(list(idx_labels))
+                pos = pos[pos >= 0]
+                if pos.size == 0:
+                    continue
+                mean_scores = scores_df.iloc[pos].mean(axis=0)
+                if mean_scores.empty:
+                    continue
+                top_ct = mean_scores.idxmax()
+                clabels[str(cl)] = top_ct
+            adata.obs["cluster_label"] = (
+                adata.obs[key].astype(str).map(clabels).fillna("unlabeled")
+            )
+            if args.debug:
+                print("[st-celltyping][dbg] cluster_label counts:")
+                print(adata.obs["cluster_label"].value_counts().head(15))
+        return adata
+
+    if args.label_mode in ("none", "cell"):
+        adata = _score_with_scanpy(adata, assign_clusters=False)
+    elif args.label_mode == "external":
+        if args.external_engine == "celltypist":
+            try:
+                from celltypist import models, annotate  # type: ignore
+            except Exception:
+                raise SystemExit(
+                    "[st-celltyping] celltypist not installed. pip install celltypist"
+                )
+            model = None
+            if args.celltypist_model:
+                model = str(normalize_path(args.celltypist_model))
+            res = annotate(adata, model=model, majority_voting=True)
+            adata.obs["celltypist_label"] = res.predicted_labels
+        else:
+            raise SystemExit(
+                "[st-celltyping] --external-engine must be set (e.g., celltypist)"
+            )
+    else:
+        # cluster-based default: engine selection (default scanpy)
+        if args.engine == "scanpy":
+            adata = _score_with_scanpy(adata, assign_clusters=True)
+        else:
+            # engine == gene_info
+            try:
+                adata = run_celltyping_with_gene_info(
+                    adata,
+                    markers_path=markers_path,
+                    markers_df=markers_df,
+                    species=species,
+                    n_top_markers=args.n_top_markers,
+                    compute_scores=args.compute_scores,
+                )
+            except SystemExit as e:
+                msg = str(e)
+                if "Could not import gene_info" in msg:
+                    print(
+                        "[st-celltyping] WARN: engine=gene_info not available; using scanpy engine instead."
+                    )
+                    adata = _score_with_scanpy(adata, assign_clusters=True)
+                else:
+                    raise
     if args.out_h5ad:
         adata.write_h5ad(str(args.out_h5ad))
         print(f"[st-celltyping] wrote {args.out_h5ad}")

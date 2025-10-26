@@ -45,7 +45,19 @@ def _ensure_leiden(adata) -> str:
             return k
     sc.pp.pca(adata, n_comps=min(50, adata.n_vars), svd_solver="arpack")
     sc.pp.neighbors(adata, n_neighbors=15, n_pcs=min(50, adata.n_vars))
-    sc.tl.leiden(adata, key_added="leiden", resolution=1.0)
+    # Future-proof Leiden call: prefer igraph flavor with directed=False
+    try:
+        sc.tl.leiden(
+            adata,
+            key_added="leiden",
+            resolution=1.0,
+            flavor="igraph",
+            n_iterations=2,
+            directed=False,
+        )
+    except Exception:
+        # Fallback for older Scanpy/without igraph
+        sc.tl.leiden(adata, key_added="leiden", resolution=1.0)
     return "leiden"
 
 

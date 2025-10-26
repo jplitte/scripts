@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xenoqc"
+version = "0.1.0"
+description = "Modular, Python-first xenotranscriptomics QC and spatial analysis"
+authors = [{name = "Your Name"}]
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "scanpy>=1.10",
+  "anndata",
+  "numpy",
+  "pandas",
+  "matplotlib",
+  "typer>=0.12",
+]
+
+[project.scripts]
+xenoqc = "xenoqc.cli.main:app"

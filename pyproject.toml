@@ -1,0 +1,33 @@
+[project]
+name = "spatial-tools"
+version = "0.0.1"
+description = "Spatial transcriptomics tools: IO, categories, analytics, celltyping, pipelines"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy",
+  "pandas",
+  "scipy",
+  "scanpy>=1.9",
+  "anndata",
+  "pyarrow>=14",
+  "matplotlib",
+  "tqdm",
+]
+
+[project.scripts]
+st-parse-h5ad = "spatialtools.io.cli.parse_h5ad:main"
+st-mtx-to-tall = "spatialtools.io.cli.mtx_to_tall:main"
+st-h5ad-to-tall = "spatialtools.io.cli.h5ad_to_tall:main"
+st-categories-from-h5ad = "spatialtools.categories.cli.categories_from_h5ad:main"
+st-analytics-specmix = "spatialtools.analytics.cli.species_mix:main"
+st-spatialqc = "spatialtools.analytics.cli.spatialqc_run:main"
+st-celltyping = "spatialtools.celltyping.cli.celltyping:main"
+st-celltyping-report = "spatialtools.celltyping.cli.report:main"
+st-run-pipeline = "spatialtools.pipelines.cli.run_pipeline:main"
+st-run-full = "spatialtools.pipelines.cli.run_full:main"
+st-qc = "spatialtools.analytics.cli.qc:main"
+st-build-reports = "spatialtools.analytics.cli.build_reports:main"
+
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"

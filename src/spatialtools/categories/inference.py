@@ -92,5 +92,13 @@ def infer_var_categories(var_df: pd.DataFrame, config_path: Path) -> pd.Series:
                 decided = list(both)[0]
         out.append(decided)
 
-    return pd.Series(out, index=var_df.index, name="category")
-
+    s = pd.Series(out, index=var_df.index, name="category")
+    # Fallback: if config is missing and var_names are Ensembl-like, assign quick prefixes
+    if s.isna().all():
+        # Simple prefix rule: ENSG -> human, ENSSSC* -> pig
+        names = pd.Index(var_df.index.astype(str))
+        mask_h = names.str.upper().str.startswith("ENSG")
+        mask_p = names.str.upper().str.startswith("ENSSSC")
+        s.loc[mask_h] = "human"
+        s.loc[mask_p] = "pig"
+    return s

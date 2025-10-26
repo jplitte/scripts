@@ -18,6 +18,8 @@ dependencies:
   - numexpr
   - statsmodels
   - h5py
+  - rasterio # needed by squidpy
+  - statsmodels
 
   # Visualization / Notebooks
   - matplotlib-base
@@ -80,8 +82,8 @@ dependencies:
   - pyfftw
 
   # Optional R bridge for SpotClean, etc. (remove if not needed)
-  - r-base
-  - rpy2
+  #- r-base
+  #- rpy2
 
   # Utilities
   - requests
@@ -99,7 +101,7 @@ dependencies:
   - mypy
 
   - pip:
-      - scvi-tools>=1.2
+      - scvi-tools>=1.2 #SVCI, DestVI, Stereoscope
       - annsql
       - asciitree
       - memory-profiler
@@ -108,6 +110,12 @@ dependencies:
       - xarray-schema
       - notebook
       - tabulate
+      - spatialalde #spatial variable gene detection
+      - cell2location #deconvolution
+      - scib #LISI & integration metrics
+      - adjustText #wordmap labels
+      - scarpy #ambient RNA denoising
+      - spotcleanpy #spot correction
       # add later, only if needed:
       # - scanorama
       # - fastcluster

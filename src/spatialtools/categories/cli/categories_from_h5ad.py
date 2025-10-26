@@ -39,6 +39,23 @@ def main() -> None:
     in_path = normalize_path(args.h5ad)
     refs_dir = normalize_path(args.refs_dir) if args.refs_dir else normalize_path(cfg_value(cfg_dict, "paths.refs_dir", default_refs_dir()))
     cfg = normalize_path(args.species_config) if args.species_config else normalize_path(cfg_value(cfg_dict, "species.config", refs_dir / "species.yml"))
+    # Validate species config path; try sensible fallbacks if missing
+    if not cfg.exists():
+        candidates = []
+        # repo-local refs/species.yml
+        repo_root = Path(__file__).resolve().parents[4]
+        candidates.append(repo_root / "refs" / "species.yml")
+        # user refs dir default
+        candidates.append(normalize_path(default_refs_dir() / "species.yml"))
+        used = None
+        for c in candidates:
+            if c.exists():
+                print(f"[st-categories-from-h5ad] NOTE: species config not found at {cfg}. Using {c} instead.")
+                cfg = c
+                used = c
+                break
+        if used is None:
+            raise SystemExit(f"[st-categories-from-h5ad] species config not found: {cfg}")
     # Output dir and analysis tag can be provided via flags or config
     cfg_out_dir = cfg_value(cfg_dict, "paths.out_dir")
     cfg_analysis_tag = cfg_value(cfg_dict, "paths.analysis_tag")
@@ -133,7 +150,10 @@ def main() -> None:
     if args.save_h5ad:
         # Add species alias and counts into a copy
         adata_out = adata.copy()
-        adata_out.var["species"] = adata.var["category"].astype("string")
+        # Ensure we avoid pandas nullable StringArray to keep AnnData writers happy
+        # Use plain Python strings (object) or a categorical with object categories
+        species_vals = adata.var["category"].astype(str)
+        adata_out.var["species"] = pd.Categorical(species_vals)
         # transfer per-cell metrics to obs
         for c in categories:
             adata_out.obs[f"total_{c}_umis"] = out_df.loc[adata_out.obs_names.astype(str), f"total_{c}_umis"].values

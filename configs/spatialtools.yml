@@ -10,7 +10,8 @@ paths:
 
 species:
   # Path to the categories/species config
-  config: /mnt/c/Users/jpl263/data/refs/species.yml
+  # Prefer the user refs location; tool will fall back to repo refs/species.yml if missing.
+  config: /mnt/c/Users/jpl263/refs/species.yml
 
 analytics:
   # Default categories for scatter plots

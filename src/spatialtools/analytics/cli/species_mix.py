@@ -80,6 +80,44 @@ def _scatter(df: pd.DataFrame, x_cat: str, y_cat: str, outdir: Path, log10: bool
     plt.close(fig)
 
 
+def _hexbin(df: pd.DataFrame, x_key: str, y_key: str, outdir: Path, log10: bool, suffix: str) -> None:
+    x = df.get(x_key, pd.Series(0, index=df.index)).to_numpy()
+    y = df.get(y_key, pd.Series(0, index=df.index)).to_numpy()
+    if log10:
+        x = np.log10(x + 1.0)
+        y = np.log10(y + 1.0)
+    fig, ax = plt.subplots()
+    hb = ax.hexbin(x, y, gridsize=50, bins='log')
+    ax.set_xlabel(x_key + (" (log10)" if log10 else ""))
+    ax.set_ylabel(y_key + (" (log10)" if log10 else ""))
+    ax.set_title(f"Hexbin: {y_key} vs {x_key}")
+    plt.colorbar(hb, ax=ax, label='log10(count)')
+    plt.tight_layout()
+    out = outdir / f"hexbin_{y_key}_vs_{x_key}_{suffix}.png"
+    fig.savefig(out, dpi=160, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _ratio_hist(df: pd.DataFrame, x_cat: str, y_cat: str, outdir: Path) -> None:
+    # log10 ratio human/pig and pig/human for symmetry
+    x = df.get(f"total_{x_cat}_umis", pd.Series(0, index=df.index)).to_numpy()
+    y = df.get(f"total_{y_cat}_umis", pd.Series(0, index=df.index)).to_numpy()
+    eps = 1e-9
+    r1 = np.log10((y + eps) / (x + eps))
+    r2 = np.log10((x + eps) / (y + eps))
+    fig, axes = plt.subplots(1, 2, figsize=(8, 3))
+    axes[0].hist(r1, bins=60)
+    axes[0].set_title(f"log10({y_cat}/{x_cat}) UMIs")
+    axes[1].hist(r2, bins=60)
+    axes[1].set_title(f"log10({x_cat}/{y_cat}) UMIs")
+    for ax in axes:
+        ax.set_ylabel('cells')
+    plt.tight_layout()
+    out = outdir / f"ratio_hist_{y_cat}_vs_{x_cat}_umis.png"
+    fig.savefig(out, dpi=160, bbox_inches='tight')
+    plt.close(fig)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Analytics for multi-category counts table")
     ap.add_argument("--counts", required=True, type=Path)
@@ -88,6 +126,7 @@ def main() -> None:
     ap.add_argument("--y-cat", default=None)
     ap.add_argument("--log10", action="store_true")
     ap.add_argument("--use-genes", action="store_true", help="Plot detected gene counts instead of UMI totals")
+    ap.add_argument("--all-plots", action="store_true", default=True, help="Generate full set of UMIs and genes plots in linear and log scales")
     args = ap.parse_args()
 
     df = _read_counts(args.counts)
@@ -99,14 +138,39 @@ def main() -> None:
     m = _metrics(df, cats)
     m.to_csv(outdir / "analytics_metrics.csv", index=False)
 
-    # Scatter if possible
-    if args.x_cat and args.y_cat:
-        if args.x_cat in cats and args.y_cat in cats:
-            _scatter(df, args.x_cat, args.y_cat, outdir, args.log10, args.use_genes)
+    # Plots
+    def _do_plots(xc: str, yc: str):
+        # UMIs linear + log
+        _scatter(df, xc, yc, outdir, False, False)
+        _scatter(df, xc, yc, outdir, True, False)
+        # Genes linear + log (if available)
+        if f"{xc}_genes" in df.columns and f"{yc}_genes" in df.columns:
+            _scatter(df, xc, yc, outdir, False, True)
+            _scatter(df, xc, yc, outdir, True, True)
+            _hexbin(df, f"{xc}_genes", f"{yc}_genes", outdir, False, "genes_lin")
+            _hexbin(df, f"{xc}_genes", f"{yc}_genes", outdir, True, "genes_log")
+        # Hexbin UMIs
+        _hexbin(df, f"total_{xc}_umis", f"total_{yc}_umis", outdir, False, "umis_lin")
+        _hexbin(df, f"total_{xc}_umis", f"total_{yc}_umis", outdir, True, "umis_log")
+        # Ratio histograms (UMIs)
+        _ratio_hist(df, xc, yc, outdir)
+
+    if args.all_plots:
+        if args.x_cat and args.y_cat and (args.x_cat in cats and args.y_cat in cats):
+            _do_plots(args.x_cat, args.y_cat)
+        elif len(cats) >= 2:
+            _do_plots(cats[0], cats[1])
         else:
-            print(f"[st-analytics-specmix] requested x/y cats not found: {args.x_cat}, {args.y_cat}")
-    elif len(cats) >= 2:
-        _scatter(df, cats[0], cats[1], outdir, args.log10, args.use_genes)
+            print("[st-analytics-specmix] not enough categories to plot")
+    else:
+        # Only single scatter as per flags
+        if args.x_cat and args.y_cat:
+            if args.x_cat in cats and args.y_cat in cats:
+                _scatter(df, args.x_cat, args.y_cat, outdir, args.log10, args.use_genes)
+            else:
+                print(f"[st-analytics-specmix] requested x/y cats not found: {args.x_cat}, {args.y_cat}")
+        elif len(cats) >= 2:
+            _scatter(df, cats[0], cats[1], outdir, args.log10, args.use_genes)
 
     print(f"[st-analytics-specmix] OK: wrote analytics to {outdir}")
 

@@ -1,14 +1,73 @@
 from __future__ import annotations
 
-import numpy as np, pandas as pd, matplotlib.pyplot as plt
+import numpy as np
+import matplotlib.pyplot as plt
 from matplotlib.cm import get_cmap
+from pathlib import Path
+import scanpy as sc
+import squidpy as sq
 
 
-"""Plot stubs for multi-category analytics."""
+class Plotter:
+    def __init__(self, out_dir: Path):
+        self.out_dir = Path(out_dir)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        sc.settings.figdir = str(self.out_dir)
 
+    def scatter_two_categories(self, df, x_key: str, y_key: str, log10=False, fname: str | None = None):
+        x = df[x_key].to_numpy()
+        y = df[y_key].to_numpy()
+        if log10:
+            x = np.log10(x + 1.0)
+            y = np.log10(y + 1.0)
+        fig, ax = plt.subplots()
+        ax.scatter(x, y, s=8, alpha=0.6)
+        ax.set_xlabel(x_key + (" (log10)" if log10 else ""))
+        ax.set_ylabel(y_key + (" (log10)" if log10 else ""))
+        ax.set_title(f"{y_key} vs {x_key} per cell")
+        plt.tight_layout()
+        out = self.out_dir / (fname or f"scatter_{y_key}_vs_{x_key}.png")
+        fig.savefig(out, dpi=160)
+        plt.close(fig)
 
-def scatter_counts_stub():
-    print("[analytics.plots] scatter_counts: stub")
+    def ratio_hist(self, adata, ratio_key: str, fname: str = "hist_ratio.png"):
+        fig, ax = plt.subplots()
+        ax.hist(np.log10(adata.obs[ratio_key] + 1e-12), bins=60)
+        ax.set_xlabel(f"log10({ratio_key})")
+        ax.set_ylabel("Cells")
+        ax.set_title(f"Distribution of {ratio_key}")
+        plt.tight_layout()
+        fig.savefig(self.out_dir / fname, dpi=160)
+        plt.close(fig)
+
+    def umap_overlays(self, adata, keys, vmax_keys=None, fname: str = "umap_overlays.png", leiden_key: str | None = None):
+        vmax = None
+        if vmax_keys:
+            vmax = {k: float(np.percentile(adata.obs[k], 99)) for k in vmax_keys if k in adata.obs}
+        sc.pl.umap(
+            adata,
+            color=keys + ([leiden_key] if (leiden_key and leiden_key in adata.obs) else []),
+            vmax=vmax,
+            wspace=0.4,
+            show=False,
+            save=None,
+        )
+        plt.savefig(self.out_dir / fname, dpi=180, bbox_inches="tight")
+        plt.close()
+
+    def spatial_overlays(self, adata, keys=("human_pig_ratio", "dual_expressing"), fname: str = "spatial_overlays.png"):
+        if "spatial" in adata.obsm_keys():
+            sq.pl.spatial_scatter(
+                adata,
+                shape=None,
+                color=list(keys),
+                img=None,
+                figsize=(6, 6),
+                dpi=180,
+                show=False,
+            )
+            plt.savefig(self.out_dir / fname, dpi=180, bbox_inches="tight")
+            plt.close()
 
 
 """
