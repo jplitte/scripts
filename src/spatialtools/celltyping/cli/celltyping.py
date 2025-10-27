@@ -23,6 +23,30 @@ import pandas as pd
 
 
 def main() -> None:
+    def _read_markers_file(p: Path) -> pd.DataFrame:
+        s = str(p).lower()
+        if s.endswith(".parquet"):
+            return pd.read_parquet(p)
+        if s.endswith(".csv"):
+            return pd.read_csv(p)
+        if s.endswith(".tsv") or s.endswith(".txt"):
+            return pd.read_csv(p, sep="\t")
+        if s.endswith(".rds"):
+            try:
+                import pyreadr  # type: ignore
+            except Exception:
+                raise SystemExit("[st-celltyping] Need 'pyreadr' to read .rds markers. pip install pyreadr")
+            res = pyreadr.read_r(p)
+            obj = None
+            for _, v in res.items():
+                obj = v
+                break
+            if obj is None:
+                raise SystemExit(f"[st-celltyping] .rds file empty or unreadable: {p}")
+            if not isinstance(obj, pd.DataFrame):
+                raise SystemExit(f"[st-celltyping] .rds does not contain a data.frame: {p}")
+            return obj
+        raise SystemExit(f"[st-celltyping] Unsupported markers file: {p}")
     ap = argparse.ArgumentParser(description="Cell typing via gene_info markers")
     ap.add_argument("--h5ad", required=True, type=Path)
     ap.add_argument(
@@ -154,6 +178,16 @@ def main() -> None:
                 combined_path = normalize_path(cat_dir / combined)
             if combined_path.exists():
                 markers_path = combined_path
+        # If no explicit combined file, but an RDS is present in the category dir, prefer it
+        if markers_path is None:
+            try:
+                rds_files = sorted([p for p in cat_dir.glob("*.rds") if p.is_file()])
+                if rds_files:
+                    markers_path = normalize_path(rds_files[0])
+                    if args.debug:
+                        print(f"[st-celltyping][dbg] using RDS markers: {markers_path}")
+            except Exception:
+                pass
         if markers_path is None:
             # Collect TSV files with include/exclude rules
             include = (cat_rules.get("include") if cat_rules else None) or []
@@ -236,17 +270,19 @@ def main() -> None:
                 ) -> pd.DataFrame:
                     cols = {_norm(c): c for c in df.columns}
                     # gene_symbol candidates
+                    # Prefer human-readable symbols over generic 'gene' IDs when both exist.
+                    # This improves matching to AnnData var_names which are commonly symbols.
                     gene_candidates = [
                         "gene_symbol",
                         "symbol",
-                        "gene",
                         "gene_name",
                         "hgnc_symbol",
-                        "geneid",
+                        "gene",
                         "gene_id",
                         "ensembl_gene_id",
                         "ensgid",
                         "enstid",
+                        "geneid",
                     ]
                     ct_candidates = [
                         "cell_type_norm",
@@ -295,17 +331,16 @@ def main() -> None:
                     # Attempt wide-table parsing: treat df as genes x cell_types matrix
                     id_candidates = [
                         "gene_symbol",
-                        "gene",
                         "gene_name",
+                        "symbol",
                         "hgnc_symbol",
+                        "gene",
+                        "gene_id",
                         "ensembl_gene_id",
                         "ensgid",
-                        "gene_id",
                     ]
                     cols_norm = {_norm(c): c for c in raw_df.columns}
-                    id_col = next(
-                        (cols_norm[c] for c in id_candidates if c in cols_norm), None
-                    )
+                    id_col = next((cols_norm[c] for c in id_candidates if c in cols_norm), None)
                     if id_col is None:
                         print(
                             f"[st-celltyping] WARN: wide TSV detected but no gene id/symbol column found. Columns: {list(raw_df.columns)[:8]}..."
@@ -323,6 +358,26 @@ def main() -> None:
                         long_rows = []
                         top_k = int(max(1, args.wide_top_k))
                         min_val = args.wide_min_value
+                        # Optional: build a map from Ensembl IDs to human ortholog symbols (pig -> human)
+                        id_to_symbol = None
+                        if str(category).lower() == "pig" and "human_orthologs" in raw_df.columns:
+                            # Choose a gene ID column present in the mapping
+                            gid_key = None
+                            for cand in ("ensembl_gene_id", "ensgid", "gene_id"):
+                                if cand in raw_df.columns:
+                                    gid_key = cand
+                                    break
+                            if gid_key is not None:
+                                # Prepare cleaned mapping (strip Ensembl version suffix)
+                                import re as _re
+                                def _first_token(x: str) -> str:
+                                    parts = [p for p in _re.split(r"[;|,\s]+", str(x)) if p]
+                                    return parts[0] if parts else str(x)
+                                mdf = raw_df[[gid_key, "human_orthologs"]].dropna().copy()
+                                mdf[gid_key] = mdf[gid_key].astype(str).str.replace(r"\..*$", "", regex=True)
+                                mdf["human_orthologs"] = mdf["human_orthologs"].astype(str).map(_first_token)
+                                id_to_symbol = dict(zip(mdf[gid_key].astype(str), mdf["human_orthologs"].astype(str)))
+
                         for vc in val_cols:
                             series = pd.to_numeric(raw_df[vc], errors="coerce")
                             if min_val is not None:
@@ -339,6 +394,10 @@ def main() -> None:
                             # Clean the column name to a concise cell_type
                             ct_name = str(vc).split(".")[0].strip()
                             for g in genes:
+                                # If mapping is available (pig), remap Ensembl IDs to human symbols
+                                if id_to_symbol is not None:
+                                    g_clean = str(g).split(".")[0]
+                                    g = id_to_symbol.get(g_clean, g_clean)
                                 long_rows.append(
                                     {
                                         "gene_symbol": g,
@@ -356,6 +415,165 @@ def main() -> None:
                         f"[st-celltyping] No usable markers after parsing TSVs under {cat_dir}. Provide a combined_file or adjust include/exclude."
                     )
                 markers_df = std
+        else:
+            # An explicit markers_path was found. If it is an RDS, attempt to read and standardize now.
+            mp = str(markers_path)
+            if mp.lower().endswith(".rds"):
+                try:
+                    rdf: pd.DataFrame | None = None
+                    # First attempt: pyreadr (fast for data.frames)
+                    try:
+                        import pyreadr  # type: ignore
+                        res = pyreadr.read_r(markers_path)
+                        obj = None
+                        for _, v in res.items():
+                            obj = v
+                            break
+                        if isinstance(obj, pd.DataFrame):
+                            rdf = obj
+                    except Exception:
+                        rdf = None
+                    # Second attempt: rpy2 (can read non-data.frame RDS)
+                    if rdf is None:
+                        try:
+                            from rpy2.robjects import r as _r  # type: ignore
+                            from rpy2.robjects import pandas2ri as _p2r  # type: ignore
+                            _p2r.activate()
+                            robj = _r['readRDS'](str(markers_path))
+                            # Try direct conversion
+                            try:
+                                conv = _p2r.rpy2py(robj)
+                                if isinstance(conv, pd.DataFrame):
+                                    rdf = conv
+                                else:
+                                    rdf = None
+                            except Exception:
+                                rdf = None
+                            # If object is a list-like, probe elements
+                            if rdf is None and hasattr(robj, 'names'):
+                                try:
+                                    for nm in list(robj.names):
+                                        try:
+                                            elem = robj.rx2(nm)
+                                            conv = _p2r.rpy2py(elem)
+                                            if isinstance(conv, pd.DataFrame):
+                                                rdf = conv
+                                                break
+                                        except Exception:
+                                            continue
+                                except Exception:
+                                    pass
+                        except Exception:
+                            pass
+                    if rdf is None:
+                        raise SystemExit(
+                            "[st-celltyping] Could not parse .rds markers. Install 'pyreadr' or 'rpy2', or provide TSV/Parquet."
+                        )
+                    # Apply the same standardization as TSV path
+                    import re as _re
+                    def _norm(s: str) -> str:
+                        s2 = _re.sub(r"[^0-9a-zA-Z]+", "_", str(s).lower()).strip("_")
+                        s2 = _re.sub(r"__+", "_", s2)
+                        return s2
+                    cols = {_norm(c): c for c in rdf.columns}
+                    gene_candidates = [
+                        "gene_symbol",
+                        "symbol",
+                        "gene_name",
+                        "hgnc_symbol",
+                        "gene",
+                        "gene_id",
+                        "ensembl_gene_id",
+                        "ensgid",
+                        "enstid",
+                        "geneid",
+                    ]
+                    ct_candidates = [
+                        "cell_type_norm",
+                        "cell_type",
+                        "celltype",
+                        "cell_type_display",
+                        "celltype_norm",
+                        "ct",
+                        "cluster",
+                        "cluster_label",
+                        "label",
+                    ]
+                    sp_candidates = ["species", "organism"]
+                    wt_candidates = ["weight", "score", "marker_weight"]
+                    gene_col = next((cols[c] for c in gene_candidates if c in cols), None)
+                    ct_col = next((cols[c] for c in ct_candidates if c in cols), None)
+                    sp_col = next((cols[c] for c in sp_candidates if c in cols), None)
+                    wt_col = next((cols[c] for c in wt_candidates if c in cols), None)
+                    if gene_col is not None and ct_col is not None:
+                        std = pd.DataFrame({
+                            "gene_symbol": rdf[gene_col].astype(str),
+                            "cell_type_norm": rdf[ct_col].astype(str),
+                            "species": (rdf[sp_col].astype(str) if sp_col else str(category)),
+                        })
+                        std["weight"] = (
+                            pd.to_numeric(rdf[wt_col], errors="coerce").fillna(1.0).astype(float)
+                        ) if wt_col else 1.0
+                        markers_df = std.dropna(subset=["gene_symbol", "cell_type_norm"])  # type: ignore[arg-type]
+                    else:
+                        # Attempt wide parsing (genes x cell_types)
+                        id_candidates = [
+                            "gene_symbol",
+                            "gene_name",
+                            "symbol",
+                            "hgnc_symbol",
+                            "gene",
+                            "gene_id",
+                            "ensembl_gene_id",
+                            "ensgid",
+                        ]
+                        id_col = next((cols[c] for c in id_candidates if c in cols), None)
+                        if id_col is None:
+                            raise SystemExit(
+                                f"[st-celltyping] .rds markers wide-table lacks a gene id column. Columns: {list(rdf.columns)[:12]}"
+                            )
+                        val_cols = [c for c in rdf.columns if c != id_col and str(c).lower() not in ("species", "organism", "human_orthologs")]
+                        top_k = int(max(1, args.wide_top_k))
+                        min_val = args.wide_min_value
+                        long_rows = []
+                        import numpy as _np
+                        # Optional mapping from ID -> human symbols if provided
+                        id_to_symbol = None
+                        if "human_orthologs" in rdf.columns:
+                            import re as _re
+                            def _first_token(x: str) -> str:
+                                parts = [p for p in _re.split(r"[;|,\s]+", str(x)) if p]
+                                return parts[0] if parts else str(x)
+                            mdf = rdf[[id_col, "human_orthologs"]].dropna().copy()
+                            mdf[id_col] = mdf[id_col].astype(str).str.replace(r"\..*$", "", regex=True)
+                            mdf["human_orthologs"] = mdf["human_orthologs"].astype(str).map(_first_token)
+                            id_to_symbol = dict(zip(mdf[id_col].astype(str), mdf["human_orthologs"].astype(str)))
+                        for vc in val_cols:
+                            series = pd.to_numeric(rdf[vc], errors="coerce")
+                            if min_val is not None:
+                                mask = series.fillna(0) >= float(min_val)
+                                genes = rdf.loc[mask, id_col].astype(str).tolist()
+                            else:
+                                svals = series.fillna(-1e30).to_numpy()
+                                if svals.size == 0:
+                                    continue
+                                k = min(top_k, svals.size)
+                                idx = _np.argpartition(svals, -k)[-k:]
+                                genes = rdf.iloc[idx][id_col].astype(str).tolist()
+                            ct_name = str(vc).split(".")[0].strip()
+                            for g in genes:
+                                g_clean = str(g).split(".")[0]
+                                if id_to_symbol is not None:
+                                    g_clean = id_to_symbol.get(g_clean, g_clean)
+                                long_rows.append({
+                                    "gene_symbol": g_clean,
+                                    "cell_type_norm": ct_name,
+                                    "species": str(category),
+                                    "weight": 1.0,
+                                })
+                        markers_df = pd.DataFrame(long_rows)
+                except Exception as e:
+                    raise SystemExit(f"[st-celltyping] Failed to read/process RDS markers: {e}")
     # Debug markers summary
     if args.debug:
         if markers_df is not None and not markers_df.empty:
@@ -389,7 +607,22 @@ def main() -> None:
         df_to_write.to_parquet(export_path, index=False)
         print(f"[st-celltyping] exported markers to {export_path}")
 
-    adata = sc.read_h5ad(str(normalize_path(args.h5ad)), backed=None)
+    # Resolve and validate input path (.h5ad/.hd5a)
+    in_path = normalize_path(args.h5ad)
+    if not in_path.exists():
+        alt = None
+        if in_path.suffix.lower() == ".hd5a":
+            alt = in_path.with_suffix(".h5ad")
+        elif in_path.suffix.lower() == ".h5ad":
+            alt = in_path.with_suffix(".hd5a")
+        if alt is not None and alt.exists():
+            if args.debug:
+                print(f"[st-celltyping][dbg] input not found: {in_path}. Using alternate: {alt}")
+            in_path = alt
+    if not in_path.exists():
+        raise SystemExit(f"[st-celltyping] Input .h5ad not found: {in_path}")
+
+    adata = sc.read_h5ad(str(in_path), backed=None)
     if args.debug:
         print(f"[st-celltyping][dbg] adata shape: {adata.n_obs} cells x {adata.n_vars} genes")
     # Optionally import neighbors (precomputed) for faster Leiden
@@ -459,13 +692,7 @@ def main() -> None:
         if markers_df is not None:
             mdf = markers_df.copy()
         elif markers_path is not None:
-            mp = str(markers_path)
-            if mp.lower().endswith(".parquet"):
-                mdf = pd.read_parquet(markers_path)
-            elif mp.lower().endswith(".csv"):
-                mdf = pd.read_csv(markers_path)
-            else:
-                mdf = pd.read_csv(markers_path, sep="\t")
+            mdf = _read_markers_file(markers_path)
         if mdf is None or mdf.empty:
             raise SystemExit(
                 "[st-celltyping] No marker data available for Scanpy fallback"
@@ -497,10 +724,12 @@ def main() -> None:
         score_names: list[str] = []
         score_arrays: list[np.ndarray] = []
         zero_sets = 0
+        present_counts: dict[str, int] = {}
         for ct, genes in marker_sets.items():
             genes_present = sym_index.intersection(
                 pd.Index([str(g) for g in genes])
             ).tolist()
+            present_counts[str(ct)] = len(genes_present)
             score_names.append(str(ct))
             if not genes_present:
                 # keep zeros without touching adata.obs
@@ -534,6 +763,14 @@ def main() -> None:
             adata.obs["cell_label"] = best
             if args.debug:
                 print(f"[st-celltyping][dbg] ct_scores shape={adata.obsm['ct_scores'].shape} zero_sets={zero_sets}")
+                # Show top-10 cell types by number of marker genes present
+                try:
+                    top_ct = sorted(present_counts.items(), key=lambda x: x[1], reverse=True)[:10]
+                    print("[st-celltyping][dbg] top cell types by matched markers:")
+                    for name, cnt in top_ct:
+                        print(f"  {name}: {cnt}")
+                except Exception:
+                    pass
                 print("[st-celltyping][dbg] top cell_label counts:")
                 print(adata.obs["cell_label"].value_counts().head(10))
         except Exception as e:
@@ -643,8 +880,13 @@ def main() -> None:
                 else:
                     raise
     if args.out_h5ad:
-        adata.write_h5ad(str(args.out_h5ad))
-        print(f"[st-celltyping] wrote {args.out_h5ad}")
+        out_path = normalize_path(args.out_h5ad)
+        # Guard against placeholders like '...' or '<ts>' that won't be expanded
+        if '...' in str(out_path) or '<' in str(out_path) or '>' in str(out_path):
+            raise SystemExit(f"[st-celltyping] Invalid --out-h5ad path contains placeholders: {out_path}")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        adata.write_h5ad(str(out_path))
+        print(f"[st-celltyping] wrote {out_path}")
     else:
         print("[st-celltyping] labeling complete (no output file requested)")
 

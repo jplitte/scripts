@@ -1,0 +1,179 @@
+   1: #!/usr/bin/env python3
+   2: from __future__ import annotations
+   3: 
+   4: """
+   5: st-analytics-specmix
+   6: 
+   7: Compute simple analytics and plots from a per-cell counts table produced by
+   8: st-categories-from-h5ad (cell_category_counts.{parquet,csv}). Supports any number
+   9: of categories; for plotting a scatter, specify which two categories to use.
+  10: """
+  11: 
+  12: import argparse
+  13: from pathlib import Path
+  14: import os
+  15: import numpy as np
+  16: import pandas as pd
+  17: import matplotlib
+  18: 
+  19: matplotlib.use("Agg")
+  20: import matplotlib.pyplot as plt
+  21: 
+  22: 
+  23: def _read_counts(path: Path) -> pd.DataFrame:
+  24:     p = Path(path)
+  25:     if p.is_dir():
+  26:         for name in ("cell_category_counts.parquet", "cell_category_counts.csv"):
+  27:             if (p / name).exists():
+  28:                 p = p / name
+  29:                 break
+  30:     if p.suffix.lower() == ".parquet":
+  31:         df = pd.read_parquet(p)
+  32:     else:
+  33:         df = pd.read_csv(p)
+  34:     if "cell_id" in df.columns:
+  35:         df = df.set_index("cell_id")
+  36:     df.index = df.index.astype(str)
+  37:     return df
+  38: 
+  39: 
+  40: def _detect_categories(df: pd.DataFrame) -> list[str]:
+  41:     cats = []
+  42:     for c in df.columns:
+  43:         if c.startswith("total_") and c.endswith("_umis"):
+  44:             name = c[len("total_") : -len("_umis")]
+  45:             cats.append(name)
+  46:     return sorted(set(cats))
+  47: 
+  48: 
+  49: def _metrics(df: pd.DataFrame, cats: list[str]) -> pd.DataFrame:
+  50:     out = {"n_cells": len(df)}
+  51:     for c in cats:
+  52:         out[f"n_cells_has_{c}"] = int(df.get(f"has_{c}", False).sum())
+  53:         out[f"mean_total_{c}_umis"] = float(df.get(f"total_{c}_umis", 0.0).mean())
+  54:         out[f"median_total_{c}_umis"] = float(df.get(f"total_{c}_umis", 0.0).median())
+  55:     if "has_multi" in df.columns:
+  56:         out["n_cells_has_multi"] = int(df["has_multi"].sum())
+  57:     return pd.DataFrame([out])
+  58: 
+  59: 
+  60: def _scatter(df: pd.DataFrame, x_cat: str, y_cat: str, outdir: Path, log10: bool, use_genes: bool) -> None:
+  61:     if use_genes:
+  62:         x = df.get(f"{x_cat}_genes", pd.Series(0, index=df.index)).to_numpy()
+  63:         y = df.get(f"{y_cat}_genes", pd.Series(0, index=df.index)).to_numpy()
+  64:     else:
+  65:         x = df.get(f"total_{x_cat}_umis", pd.Series(0, index=df.index)).to_numpy()
+  66:         y = df.get(f"total_{y_cat}_umis", pd.Series(0, index=df.index)).to_numpy()
+  67:     if log10:
+  68:         x = np.log10(x + 1.0)
+  69:         y = np.log10(y + 1.0)
+  70:     fig, ax = plt.subplots()
+  71:     ax.scatter(x, y, s=6, alpha=0.6)
+  72:     xlabel = (f"{x_cat} genes" if use_genes else f"total {x_cat} UMIs") + (" (log10)" if log10 else "")
+  73:     ylabel = (f"{y_cat} genes" if use_genes else f"total {y_cat} UMIs") + (" (log10)" if log10 else "")
+  74:     ax.set_xlabel(xlabel)
+  75:     ax.set_ylabel(ylabel)
+  76:     ax.set_title((f"{y_cat} vs {x_cat} genes per cell") if use_genes else (f"{y_cat} vs {x_cat} UMIs per cell"))
+  77:     suffix = "genes" if use_genes else "umis"
+  78:     out = outdir / f"scatter_{y_cat}_vs_{x_cat}_{suffix}.png"
+  79:     fig.savefig(out, dpi=160, bbox_inches="tight")
+  80:     plt.close(fig)
+  81: 
+  82: 
+  83: def _hexbin(df: pd.DataFrame, x_key: str, y_key: str, outdir: Path, log10: bool, suffix: str) -> None:
+  84:     x = df.get(x_key, pd.Series(0, index=df.index)).to_numpy()
+  85:     y = df.get(y_key, pd.Series(0, index=df.index)).to_numpy()
+  86:     if log10:
+  87:         x = np.log10(x + 1.0)
+  88:         y = np.log10(y + 1.0)
+  89:     fig, ax = plt.subplots()
+  90:     hb = ax.hexbin(x, y, gridsize=50, bins='log')
+  91:     ax.set_xlabel(x_key + (" (log10)" if log10 else ""))
+  92:     ax.set_ylabel(y_key + (" (log10)" if log10 else ""))
+  93:     ax.set_title(f"Hexbin: {y_key} vs {x_key}")
+  94:     plt.colorbar(hb, ax=ax, label='log10(count)')
+  95:     plt.tight_layout()
+  96:     out = outdir / f"hexbin_{y_key}_vs_{x_key}_{suffix}.png"
+  97:     fig.savefig(out, dpi=160, bbox_inches="tight")
+  98:     plt.close(fig)
+  99: 
+ 100: 
+ 101: def _ratio_hist(df: pd.DataFrame, x_cat: str, y_cat: str, outdir: Path) -> None:
+ 102:     # log10 ratio human/pig and pig/human for symmetry
+ 103:     x = df.get(f"total_{x_cat}_umis", pd.Series(0, index=df.index)).to_numpy()
+ 104:     y = df.get(f"total_{y_cat}_umis", pd.Series(0, index=df.index)).to_numpy()
+ 105:     eps = 1e-9
+ 106:     r1 = np.log10((y + eps) / (x + eps))
+ 107:     r2 = np.log10((x + eps) / (y + eps))
+ 108:     fig, axes = plt.subplots(1, 2, figsize=(8, 3))
+ 109:     axes[0].hist(r1, bins=60)
+ 110:     axes[0].set_title(f"log10({y_cat}/{x_cat}) UMIs")
+ 111:     axes[1].hist(r2, bins=60)
+ 112:     axes[1].set_title(f"log10({x_cat}/{y_cat}) UMIs")
+ 113:     for ax in axes:
+ 114:         ax.set_ylabel('cells')
+ 115:     plt.tight_layout()
+ 116:     out = outdir / f"ratio_hist_{y_cat}_vs_{x_cat}_umis.png"
+ 117:     fig.savefig(out, dpi=160, bbox_inches='tight')
+ 118:     plt.close(fig)
+ 119: 
+ 120: 
+ 121: def main() -> None:
+ 122:     ap = argparse.ArgumentParser(description="Analytics for multi-category counts table")
+ 123:     ap.add_argument("--counts", required=True, type=Path)
+ 124:     ap.add_argument("--out-dir", required=False, type=Path)
+ 125:     ap.add_argument("--x-cat", default=None)
+ 126:     ap.add_argument("--y-cat", default=None)
+ 127:     ap.add_argument("--log10", action="store_true")
+ 128:     ap.add_argument("--use-genes", action="store_true", help="Plot detected gene counts instead of UMI totals")
+ 129:     ap.add_argument("--all-plots", action="store_true", default=True, help="Generate full set of UMIs and genes plots in linear and log scales")
+ 130:     args = ap.parse_args()
+ 131: 
+ 132:     df = _read_counts(args.counts)
+ 133:     cats = _detect_categories(df)
+ 134:     outdir = args.out_dir or (args.counts if args.counts.is_dir() else Path(args.counts).parent)
+ 135:     outdir = Path(outdir)
+ 136:     outdir.mkdir(parents=True, exist_ok=True)
+ 137: 
+ 138:     m = _metrics(df, cats)
+ 139:     m.to_csv(outdir / "analytics_metrics.csv", index=False)
+ 140: 
+ 141:     # Plots
+ 142:     def _do_plots(xc: str, yc: str):
+ 143:         # UMIs linear + log
+ 144:         _scatter(df, xc, yc, outdir, False, False)
+ 145:         _scatter(df, xc, yc, outdir, True, False)
+ 146:         # Genes linear + log (if available)
+ 147:         if f"{xc}_genes" in df.columns and f"{yc}_genes" in df.columns:
+ 148:             _scatter(df, xc, yc, outdir, False, True)
+ 149:             _scatter(df, xc, yc, outdir, True, True)
+ 150:             _hexbin(df, f"{xc}_genes", f"{yc}_genes", outdir, False, "genes_lin")
+ 151:             _hexbin(df, f"{xc}_genes", f"{yc}_genes", outdir, True, "genes_log")
+ 152:         # Hexbin UMIs
+ 153:         _hexbin(df, f"total_{xc}_umis", f"total_{yc}_umis", outdir, False, "umis_lin")
+ 154:         _hexbin(df, f"total_{xc}_umis", f"total_{yc}_umis", outdir, True, "umis_log")
+ 155:         # Ratio histograms (UMIs)
+ 156:         _ratio_hist(df, xc, yc, outdir)
+ 157: 
+ 158:     if args.all_plots:
+ 159:         if args.x_cat and args.y_cat and (args.x_cat in cats and args.y_cat in cats):
+ 160:             _do_plots(args.x_cat, args.y_cat)
+ 161:         elif len(cats) >= 2:
+ 162:             _do_plots(cats[0], cats[1])
+ 163:         else:
+ 164:             print("[st-analytics-specmix] not enough categories to plot")
+ 165:     else:
+ 166:         # Only single scatter as per flags
+ 167:         if args.x_cat and args.y_cat:
+ 168:             if args.x_cat in cats and args.y_cat in cats:
+ 169:                 _scatter(df, args.x_cat, args.y_cat, outdir, args.log10, args.use_genes)
+ 170:             else:
+ 171:                 print(f"[st-analytics-specmix] requested x/y cats not found: {args.x_cat}, {args.y_cat}")
+ 172:         elif len(cats) >= 2:
+ 173:             _scatter(df, cats[0], cats[1], outdir, args.log10, args.use_genes)
+ 174: 
+ 175:     print(f"[st-analytics-specmix] OK: wrote analytics to {outdir}")
+ 176: 
+ 177: 
+ 178: if __name__ == "__main__":
+ 179:     main()

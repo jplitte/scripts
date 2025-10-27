@@ -26,6 +26,8 @@ src/spatialtools/celltyping/gene_info_adapter.py
 src/spatialtools/celltyping/probabilistic.py
 src/spatialtools/celltyping/cli/__init__.py
 src/spatialtools/celltyping/cli/celltyping.py
+src/spatialtools/celltyping/cli/debug_markers.py
+src/spatialtools/celltyping/cli/rds_to_parquet.py
 src/spatialtools/celltyping/cli/report.py
 src/spatialtools/common/__init__.py
 src/spatialtools/common/config.py

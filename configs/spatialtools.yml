@@ -52,7 +52,7 @@ celltyping:
       include: []
       exclude: []
     - name: pig
-      combined_file: null
+      combined_file: pig_markers.parquet
       include: []
       exclude: []
 

@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Sequence
+
+import numpy as np
+import pandas as pd
 
 """
 Very simple parameter preset for the full pipeline.
@@ -65,6 +69,13 @@ PARAMS = {
         # Generate per-category typing plots
         "typing_report": True,
     },
+    # QC subcommands from diffusion_deconv/qc_cli (via st-qc wrapper)
+    "qc_checks": {
+        # Each entry can override h5ad/out_dir; default is annotated categories output
+        "lanes": {"enabled": False, "h5ad": None, "out_dir": None},
+        "doublet_overlay": {"enabled": False, "h5ad": None, "out_dir": None},
+        "ambient_compare": {"enabled": False, "h5ad": None, "out_dir": None},
+    },
     # SpatialQC options (applies when run_spatialqc=True)
     "run_spatialqc": True,
     "spatialqc": {
@@ -80,7 +91,56 @@ PARAMS = {
         # Merge into master_report.pdf (requires PyPDF2)
         "make_master": True,
     },
+    # External QC artefacts (Kraken / pre/post counts)
+    "external_qc": {
+        "enabled": False,
+        "kraken_report": None,
+        "bracken_report": None,
+        "pre_counts": None,
+        "post_counts": None,
+        "out_dir": None,
+    },
 }
+
+
+def _load_counts(out_dir: Path) -> pd.DataFrame:
+    parquet_path = out_dir / "cell_category_counts.parquet"
+    csv_path = out_dir / "cell_category_counts.csv"
+    if parquet_path.exists():
+        df = pd.read_parquet(parquet_path)
+    elif csv_path.exists():
+        df = pd.read_csv(csv_path)
+    else:
+        return pd.DataFrame()
+    if "cell_id" in df.columns:
+        df = df.set_index("cell_id")
+    df.index = df.index.astype(str)
+    return df
+
+
+def _inject_probabilities(h5_path: Path, counts: pd.DataFrame, categories: Sequence[str]) -> None:
+    try:
+        import scanpy as sc  # type: ignore
+    except Exception:
+        return
+    if not h5_path.exists():
+        return
+    ad = sc.read_h5ad(str(h5_path))
+    index = ad.obs_names.astype(str)
+    df = counts.reindex(index)
+    total = np.zeros(ad.n_obs, dtype=float)
+    for cat in categories or []:
+        col = f"total_{cat}_umis"
+        if col in df.columns:
+            values = df[col].to_numpy(dtype=float)
+            total += np.nan_to_num(values, nan=0.0)
+            ad.obs[col] = values
+    total = np.clip(total, 1e-9, None)
+    if "human" in categories and f"total_human_umis" in ad.obs:
+        ad.obs["p_human"] = ad.obs[f"total_human_umis"].to_numpy(dtype=float) / total
+    if "pig" in categories and f"total_pig_umis" in ad.obs:
+        ad.obs["p_pig"] = ad.obs[f"total_pig_umis"].to_numpy(dtype=float) / total
+    ad.write_h5ad(str(h5_path))
 
 
 def _ensure_src_on_path():
@@ -99,6 +159,8 @@ def main() -> None:
     from spatialtools.categories.cli.categories_from_h5ad import main as categories_main
     from spatialtools.analytics.cli.species_mix import main as analytics_main
     from spatialtools.celltyping.cli.celltyping import main as celltyping_main
+    from spatialtools.analytics.cli.qc import main as qc_main
+    from spatialtools.analytics.cli.external_qc import main as external_qc_main
 
     h5 = PARAMS.get("h5ad")
     if not h5:
@@ -111,6 +173,20 @@ def main() -> None:
     out = resolve_out_dir(
         input_path=in_path, out_dir=normalize_path(out_dir) if out_dir else None
     )
+    annotated_h5 = out / f"{Path(in_path).stem}_with_species.h5ad"
+    typed_outputs: dict[str, Path] = {}
+    counts_df = pd.DataFrame()
+    ct_params = PARAMS.get("celltyping", {}) or {}
+    an_params = PARAMS.get("analytics", {}) or {}
+    prob_categories: list[str] = []
+    for cat in ct_params.get("categories", []):
+        if cat and cat not in prob_categories:
+            prob_categories.append(str(cat))
+    for cat in [an_params.get("x_cat"), an_params.get("y_cat")]:
+        if cat and cat not in prob_categories:
+            prob_categories.append(str(cat))
+    if not prob_categories:
+        prob_categories = ["human", "pig"]
     print(f"[preset] input: {in_path}")
     print(f"[preset] out_dir: {out}")
 
@@ -136,6 +212,9 @@ def main() -> None:
         if catp.get("analysis_tag"):
             sys.argv += ["--analysis-tag", str(catp.get("analysis_tag"))]
         categories_main()
+        counts_df = _load_counts(out)
+        if not counts_df.empty:
+            _inject_probabilities(annotated_h5, counts_df, prob_categories)
 
     # 2) Analytics
     if PARAMS.get("run_analytics", True):
@@ -147,6 +226,11 @@ def main() -> None:
         counts_src = an.get("counts")
         counts_path = str(normalize_path(counts_src)) if counts_src else str(out)
         out_dir_override = an.get("out_dir")
+        if counts_df.empty:
+            counts_dir = Path(counts_path)
+            if counts_dir.is_file():
+                counts_dir = counts_dir.parent
+            counts_df = _load_counts(counts_dir)
         sys.argv = [
             "st-analytics-specmix",
             "--counts",
@@ -227,6 +311,9 @@ def main() -> None:
             sys.argv = argv
             celltyping_main()
             print(f"[preset] typed ({cat}) -> {out_h5}")
+            typed_outputs[str(cat)] = out_h5
+            if not counts_df.empty:
+                _inject_probabilities(out_h5, counts_df, prob_categories)
             # Generate typing plots for this category
             if ct.get("typing_report", True):
                 try:
@@ -244,10 +331,66 @@ def main() -> None:
                 except Exception as e:
                     print(f"[preset] WARN: typing report failed for {cat}: {e}")
 
-    # 4) SpatialQC (optional)
+    # 4) QC subcommands (lanes / doublet_overlay / ambient_compare)
+    qc_checks = PARAMS.get("qc_checks", {}) or {}
+    preferred_qc = (
+        qc_checks.get("default_h5ad")
+        or typed_outputs.get("human")
+        or (next(iter(typed_outputs.values())) if typed_outputs else None)
+        or (annotated_h5 if annotated_h5.exists() else None)
+        or in_path
+    )
+    default_qc_h5 = normalize_path(preferred_qc)
+
+    def _run_qc_subcmd(name: str) -> None:
+        cfg = qc_checks.get(name, {}) or {}
+        if not cfg.get("enabled"):
+            return
+        h5_src = normalize_path(cfg.get("h5ad") or default_qc_h5)
+        out_override = cfg.get("out_dir")
+        qc_out = normalize_path(out_override) if out_override else out
+        sys.argv = ["st-qc", name, "--h5ad", str(h5_src)]
+        if qc_out:
+            sys.argv += ["--outdir", str(qc_out)]
+        try:
+            qc_main()
+        except Exception as e:
+            print(f"[preset] WARN: qc {name} failed: {e}")
+
+    for subcmd in ("lanes", "doublet_overlay", "ambient_compare"):
+        _run_qc_subcmd(subcmd)
+
+    # 5) External QC artefacts (Kraken / pre/post counts)
+    ext = PARAMS.get("external_qc", {}) or {}
+    if ext.get("enabled"):
+        argv = ["st-external-qc"]
+        if ext.get("kraken_report"):
+            argv += ["--kraken-report", str(ext["kraken_report"])]
+        if ext.get("bracken_report"):
+            argv += ["--bracken-report", str(ext["bracken_report"])]
+        if ext.get("pre_counts"):
+            argv += ["--pre-counts", str(ext["pre_counts"])]
+        if ext.get("post_counts"):
+            argv += ["--post-counts", str(ext["post_counts"])]
+        if ext.get("out_dir"):
+            argv += ["--out-dir", str(ext["out_dir"])]
+        sys.argv = argv
+        try:
+            external_qc_main()
+        except Exception as e:
+            print(f"[preset] WARN: external QC summary failed: {e}")
+
+    # 6) SpatialQC (optional)
     if PARAMS.get("run_spatialqc", True):
         sqc = PARAMS.get("spatialqc", {}) or {}
-        qc_h5 = str(normalize_path(sqc.get("h5ad") or in_path))
+        preferred_spatial_h5 = (
+            sqc.get("h5ad")
+            or typed_outputs.get("human")
+            or (next(iter(typed_outputs.values())) if typed_outputs else None)
+            or (annotated_h5 if annotated_h5.exists() else None)
+            or in_path
+        )
+        qc_h5 = str(normalize_path(preferred_spatial_h5))
         qc_out = str(normalize_path(sqc.get("out_dir") or out))
         try:
             from spatialtools.analytics.cli.spatialqc_run import main as spatialqc_main

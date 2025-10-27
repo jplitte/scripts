@@ -1,0 +1,419 @@
+   1: #!/usr/bin/env python3
+   2: """
+   3: species_mix_analytics_plus.py
+   4: 
+   5: Efficient analytics & plots for human/pig species-mix QC **with optional probabilistic
+   6: species+cell-type integration**.
+   7: 
+   8: New features vs. original:
+   9:   - --class-probs  : path to cell_class_probs.parquet (from cell_classify_probabilistic.py)
+  10:   - --class-summary: path to cell_class_summary.csv  (same)
+  11:   - Joins summary columns (best_label, best_species, best_cell_type, entropy, species_prob_*)
+  12:     into core analytics, writes class distribution tables, and an entropy histogram.
+  13:   - Writes joined preview files for quick inspection.
+  14: 
+  15: Inputs still supported:
+  16:   - Prefer:  out/cell_species_counts.parquet
+  17:   - Fallback: out/cell_species_counts.csv
+  18:   - Optional: --h5ad only if we need gene-level counts and they are not already in counts file.
+  19: 
+  20: Outputs (default to ./out) — superset of original:
+  21:   - out/analytics_metrics.csv
+  22:   - out/analytics_metrics.md
+  23:   - out/analytics_nan_report.md
+  24:   - out/human_vs_pig_umis_scatter.png
+  25:   - (if gene counts available) out/human_pig_genes_hexbin.png
+  26:   - (if gene counts available) out/species_score_hist.png
+  27:   - out/_preview_counts_head.csv
+  28:   - out/_preview_counts_schema.md
+  29:   - ---- NEW class-aware outputs ----
+  30:   - out/_preview_class_summary_head.csv
+  31:   - out/_preview_class_probs_schema.md
+  32:   - out/class_distribution_best_species.md
+  33:   - out/class_distribution_best_cell_type.md
+  34:   - out/class_entropy_hist.png
+  35: 
+  36: Example:
+  37:   python species_mix_analytics_plus.py \
+  38:     --outdir out \
+  39:     --counts out/cell_species_counts.parquet \
+  40:     --class-summary out/cell_class_summary.csv \
+  41:     --class-probs out/cell_class_probs.parquet \
+  42:     --h5ad out/with_species.h5ad \
+  43:     --log10 --plot-max-cells 50000 --backed --subset-cells-gene 10000 --debug
+  44: """
+  45: 
+  46: from __future__ import annotations
+  47: import argparse
+  48: import os
+  49: import numpy as np
+  50: import pandas as pd
+  51: 
+  52: import matplotlib
+  53: matplotlib.use("Agg")
+  54: import matplotlib.pyplot as plt
+  55: 
+  56: import anndata as ad
+  57: import scanpy as sc
+  58: from scipy.sparse import csr_matrix
+  59: 
+  60: 
+  61: def debug_print(enabled: bool, msg: str):
+  62:     if enabled:
+  63:         print(msg)
+  64: 
+  65: 
+  66: def write_markdown_table(df: pd.DataFrame, path: str):
+  67:     with open(path, "w", encoding="utf-8") as f:
+  68:         f.write("| " + " | ".join(df.columns.astype(str)) + " |\n")
+  69:         f.write("| " + " | ".join(["---"] * len(df.columns)) + " |\n")
+  70:         for _, row in df.iterrows():
+  71:             f.write("| " + " | ".join(str(x) if x is not None else "" for x in row.values) + " |\n")
+  72: 
+  73: 
+  74: def read_counts(path: str, debug: bool = False, outdir: str = "out") -> pd.DataFrame:
+  75:     orig_path = path
+  76:     if path.endswith(".parquet"):
+  77:         df = pd.read_parquet(path)
+  78:     elif path.endswith(".csv"):
+  79:         df = pd.read_csv(path)
+  80:     else:
+  81:         if os.path.exists(os.path.join(path, "cell_species_counts.parquet")):
+  82:             path = os.path.join(path, "cell_species_counts.parquet")
+  83:             df = pd.read_parquet(path)
+  84:         elif os.path.exists(os.path.join(path, "cell_species_counts.csv")):
+  85:             path = os.path.join(path, "cell_species_counts.csv")
+  86:             df = pd.read_csv(path)
+  87:         else:
+  88:             raise FileNotFoundError(
+  89:                 f"Could not resolve counts file from: {orig_path} "
+  90:                 "(expected a .parquet or .csv file, or a directory containing one)."
+  91:             )
+  92: 
+  93:     if "cell_id" in df.columns:
+  94:         df = df.set_index("cell_id")
+  95: 
+  96:     df.index = df.index.astype(str)
+  97: 
+  98:     schema_md = os.path.join(outdir, "_preview_counts_schema.md")
+  99:     head_csv = os.path.join(outdir, "_preview_counts_head.csv")
+ 100:     os.makedirs(outdir, exist_ok=True)
+ 101:     with open(schema_md, "w", encoding="utf-8") as f:
+ 102:         f.write(f"**Counts path:** `{path}`\n\n")
+ 103:         f.write("**Columns & dtypes**:\n\n")
+ 104:         for c in df.columns:
+ 105:             f.write(f"- `{c}`: `{df[c].dtype}`\n")
+ 106:         f.write("\n**Index name:** " + str(df.index.name) + "\n")
+ 107:         f.write(f"\n**Rows:** {len(df)}\n")
+ 108:     df.head(50).to_csv(head_csv)
+ 109: 
+ 110:     debug_print(debug, f"[DEBUG] Loaded counts from: {path}")
+ 111:     debug_print(debug, f"[DEBUG] Counts shape: {df.shape}")
+ 112:     debug_print(debug, f"[DEBUG] Preview schema written: {schema_md}")
+ 113:     debug_print(debug, f"[DEBUG] Preview head written:   {head_csv}")
+ 114: 
+ 115:     return df
+ 116: 
+ 117: 
+ 118: def read_class_summary(path: str, outdir: str, debug: bool = False) -> pd.DataFrame:
+ 119:     df = pd.read_csv(path)
+ 120:     if "cell_id" in df.columns:
+ 121:         df = df.set_index("cell_id")
+ 122:     else:
+ 123:         first = df.columns[0]
+ 124:         if first.lower().startswith("unnamed"):
+ 125:             df = df.set_index(first)
+ 126:             df.index.name = "cell_id"
+ 127:     df.index = df.index.astype(str)
+ 128:     head_csv = os.path.join(outdir, "_preview_class_summary_head.csv")
+ 129:     df.head(50).to_csv(head_csv)
+ 130:     debug_print(debug, f"[DEBUG] Loaded class summary from: {path} (shape={df.shape})")
+ 131:     return df
+ 132: 
+ 133: 
+ 134: def read_class_probs(path: str, outdir: str, debug: bool = False) -> pd.DataFrame:
+ 135:     df = pd.read_parquet(path)
+ 136:     if "cell_id" in df.columns:
+ 137:         df = df.set_index("cell_id")
+ 138:     df.index = df.index.astype(str)
+ 139:     schema_md = os.path.join(outdir, "_preview_class_probs_schema.md")
+ 140:     with open(schema_md, "w", encoding="utf-8") as f:
+ 141:         f.write(f"**Class probs path:** `{path}`\n\n")
+ 142:         f.write("**Columns & dtypes**:\n\n")
+ 143:         for c in df.columns:
+ 144:             f.write(f"- `{c}`: `{df[c].dtype}`\n")
+ 145:         f.write("\n**Index name:** " + str(df.index.name) + "\n")
+ 146:         f.write(f"\n**Rows:** {len(df)}\n")
+ 147:     debug_print(debug, f"[DEBUG] Loaded class probs from: {path} (shape={df.shape})")
+ 148:     return df
+ 149: 
+ 150: 
+ 151: def load_h5ad(h5ad_path: str, backed: bool = False, subset_cells: int | None = None, debug: bool = False) -> ad.AnnData:
+ 152:     if backed and subset_cells:
+ 153:         b = sc.read_h5ad(h5ad_path, backed="r")
+ 154:         n = min(subset_cells, b.n_obs)
+ 155:         adata = b[:n, :].to_memory()
+ 156:         debug_print(debug, f"[DEBUG] h5ad backed slice -> memory: {h5ad_path} (n_obs={adata.n_obs}, n_vars={adata.n_vars})")
+ 157:         return adata
+ 158:     adata = sc.read_h5ad(h5ad_path, backed=None)
+ 159:     if subset_cells and subset_cells > 0 and subset_cells < adata.n_obs:
+ 160:         adata = adata[:subset_cells, :].copy()
+ 161:     debug_print(debug, f"[DEBUG] h5ad loaded into memory: {h5ad_path} (n_obs={adata.n_obs}, n_vars={adata.n_vars})")
+ 162:     return adata
+ 163: 
+ 164: 
+ 165: from scipy.sparse import csr_matrix
+ 166: def _to_csr(X):
+ 167:     if isinstance(X, csr_matrix):
+ 168:         return X
+ 169:     try:
+ 170:         return X.tocsr()
+ 171:     except Exception:
+ 172:         return csr_matrix(X)
+ 173: 
+ 174: 
+ 175: def _norm_ids(idx: pd.Index) -> pd.Index:
+ 176:     return idx.astype(str).str.strip().str.split(":").str[0]
+ 177: 
+ 178: 
+ 179: def compute_species_gene_counts_from_h5ad(adata: ad.AnnData, debug: bool = False) -> pd.DataFrame:
+ 180:     if "species" not in adata.var.columns:
+ 181:         raise ValueError("Expected var['species'] in the annotated .h5ad.")
+ 182:     species = adata.var["species"].astype("string")
+ 183:     human_mask = (species == "human").to_numpy(dtype=bool)
+ 184:     pig_mask = (species == "pig").to_numpy(dtype=bool)
+ 185:     X = _to_csr(adata.X)
+ 186:     total_genes = np.asarray((X > 0).sum(axis=1)).ravel()
+ 187:     human_genes = np.asarray((X[:, human_mask] > 0).sum(axis=1)).ravel()
+ 188:     pig_genes = np.asarray((X[:, pig_mask] > 0).sum(axis=1)).ravel()
+ 189:     gdf = pd.DataFrame({"cell_id": adata.obs_names.astype(str), "human_genes": human_genes, "pig_genes": pig_genes, "total_genes": total_genes}).set_index("cell_id")
+ 190:     debug_print(debug, f"[DEBUG] Computed gene counts from h5ad: shape={gdf.shape}")
+ 191:     return gdf
+ 192: 
+ 193: 
+ 194: def compute_metrics(df: pd.DataFrame, has_gene_cols: bool) -> pd.DataFrame:
+ 195:     has_human = df.get("has_human", (df.get("total_human_umis", 0) > 0)).astype(bool)
+ 196:     has_pig = df.get("has_pig", (df.get("total_pig_umis", 0) > 0)).astype(bool)
+ 197:     has_both = df.get("has_both", (has_human & has_pig)).astype(bool)
+ 198:     human_only = has_human & ~has_pig
+ 199:     pig_only = has_pig & ~has_human
+ 200:     dual = has_both
+ 201:     none = ~has_human & ~has_pig
+ 202:     out = {}
+ 203:     out["n_cells_total"] = int(len(df))
+ 204:     out["n_cells_human_only"] = int(human_only.sum())
+ 205:     out["n_cells_pig_only"] = int(pig_only.sum())
+ 206:     out["n_cells_dual"] = int(dual.sum())
+ 207:     out["n_cells_none"] = int(none.sum())
+ 208:     out["frac_dual"] = float(out["n_cells_dual"] / max(1, out["n_cells_total"]))
+ 209:     for lab, mask in [("all", slice(None)), ("human_only", human_only), ("pig_only", pig_only), ("dual", dual)]:
+ 210:         sub = df.loc[mask] if isinstance(mask, pd.Series) else df
+ 211:         if len(sub) == 0:
+ 212:             out[f"{lab}_mean_total_human_umis"] = np.nan
+ 213:             out[f"{lab}_median_total_human_umis"] = np.nan
+ 214:             out[f"{lab}_mean_total_pig_umis"] = np.nan
+ 215:             out[f"{lab}_median_total_pig_umis"] = np.nan
+ 216:         else:
+ 217:             out[f"{lab}_mean_total_human_umis"] = float(sub["total_human_umis"].mean())
+ 218:             out[f"{lab}_median_total_human_umis"] = float(sub["total_human_umis"].median())
+ 219:             out[f"{lab}_mean_total_pig_umis"] = float(sub["total_pig_umis"].mean())
+ 220:             out[f"{lab}_median_total_pig_umis"] = float(sub["total_pig_umis"].median())
+ 221:     x = df["total_human_umis"].to_numpy()
+ 222:     y = df["total_pig_umis"].to_numpy()
+ 223:     out["pearson_human_pig_umis"] = float(np.corrcoef(x, y)[0, 1]) if len(df) > 1 and np.std(x) > 0 and np.std(y) > 0 else np.nan
+ 224:     out["pct_zero_human_umis"] = float(np.mean(x == 0.0))
+ 225:     out["pct_zero_pig_umis"] = float(np.mean(y == 0.0))
+ 226:     if has_gene_cols:
+ 227:         for lab, mask in [("all", slice(None)), ("human_only", human_only), ("pig_only", pig_only), ("dual", dual)]:
+ 228:             sub = df.loc[mask] if isinstance(mask, pd.Series) else df
+ 229:             if len(sub) == 0:
+ 230:                 out[f"{lab}_mean_human_genes"] = np.nan
+ 231:                 out[f"{lab}_median_human_genes"] = np.nan
+ 232:                 out[f"{lab}_mean_pig_genes"] = np.nan
+ 233:                 out[f"{lab}_median_pig_genes"] = np.nan
+ 234:                 out[f"{lab}_mean_total_genes"] = np.nan
+ 235:                 out[f"{lab}_median_total_genes"] = np.nan
+ 236:             else:
+ 237:                 out[f"{lab}_mean_human_genes"] = float(sub["human_genes"].mean())
+ 238:                 out[f"{lab}_median_human_genes"] = float(sub["human_genes"].median())
+ 239:                 out[f"{lab}_mean_pig_genes"] = float(sub["pig_genes"].mean())
+ 240:                 out[f"{lab}_median_pig_genes"] = float(sub["pig_genes"].median())
+ 241:                 out[f"{lab}_mean_total_genes"] = float(sub["total_genes"].mean())
+ 242:                 out[f"{lab}_median_total_genes"] = float(sub["total_genes"].median())
+ 243:     if "best_species" in df.columns:
+ 244:         for sp in sorted(df["best_species"].dropna().unique().tolist()):
+ 245:             out[f"n_best_species_{sp}"] = int((df["best_species"] == sp).sum())
+ 246:         for c in df.columns:
+ 247:             if c.startswith("species_prob_"):
+ 248:                 out[f"mean_{c}"] = float(df[c].mean())
+ 249:     return pd.DataFrame([out])
+ 250: 
+ 251: 
+ 252: def scatter_human_vs_pig_umis(df: pd.DataFrame, out_png: str, log10: bool, max_points: int | None):
+ 253:     x = df["total_human_umis"].to_numpy()
+ 254:     y = df["total_pig_umis"].to_numpy()
+ 255:     if max_points and len(x) > max_points:
+ 256:         idx = np.random.RandomState(0).choice(len(x), size=max_points, replace=False)
+ 257:         x, y = x[idx], y[idx]
+ 258:     if log10:
+ 259:         x, y = np.log10(x + 1.0), np.log10(y + 1.0)
+ 260:         xlabel, ylabel = "log10(Human UMIs + 1)", "log10(Pig UMIs + 1)"
+ 261:     else:
+ 262:         xlabel, ylabel = "Human UMIs per cell", "Pig UMIs per cell"
+ 263:     plt.figure(figsize=(6, 6))
+ 264:     plt.scatter(x, y, s=2, alpha=0.5)
+ 265:     plt.xlabel(xlabel)
+ 266:     plt.ylabel(ylabel)
+ 267:     plt.title("Human vs Pig UMIs per cell")
+ 268:     plt.tight_layout()
+ 269:     plt.savefig(out_png, dpi=200)
+ 270:     plt.close()
+ 271: 
+ 272: 
+ 273: def hexbin_human_pig_genes(df: pd.DataFrame, out_png: str, log10: bool = False, gridsize: int = 75, max_points: int | None = None, debug: bool = False, vmin: float | None = None, vmax: float | None = None):
+ 274:     x = df["human_genes"].to_numpy()
+ 275:     y = df["pig_genes"].to_numpy()
+ 276:     if max_points and len(x) > max_points:
+ 277:         idx = np.random.RandomState(0).choice(len(x), size=max_points, replace=False)
+ 278:         x, y = x[idx], y[idx]
+ 279:     finite_mask = np.isfinite(x) & np.isfinite(y)
+ 280:     x = x[finite_mask]; y = y[finite_mask]
+ 281:     if x.size == 0:
+ 282:         print("[WARN hexbin] No finite points available for hexbin; skipping plot.")
+ 283:         return
+ 284:     if log10:
+ 285:         x = np.log10(x + 1.0); y = np.log10(y + 1.0)
+ 286:         xlabel = "log10(Human detected genes + 1)"; ylabel = "log10(Pig detected genes + 1)"
+ 287:     else:
+ 288:         xlabel = "Human detected genes per cell"; ylabel = "Pig detected genes per cell"
+ 289:     x_min, x_max = np.nanmin(x), np.nanmax(x)
+ 290:     y_min, y_max = np.nanmin(y), np.nanmax(y)
+ 291:     if x_min == x_max: x_max = x_min + 1e-9
+ 292:     if y_min == y_max: y_max = y_min + 1e-9
+ 293:     plt.figure(figsize=(6, 6))
+ 294:     hb = plt.hexbin(x, y, gridsize=gridsize, bins="log", vmin=vmin, vmax=vmax)
+ 295:     plt.xlabel(xlabel); plt.ylabel(ylabel); plt.title("Human vs Pig detected genes (hexbin)")
+ 296:     try:
+ 297:         cb = plt.colorbar(hb); cb.set_label("log10(count)")
+ 298:     except Exception: pass
+ 299:     plt.tight_layout(); plt.savefig(out_png, dpi=200); plt.close()
+ 300: 
+ 301: 
+ 302: def species_score_hist(df: pd.DataFrame, out_png: str, bins: int, log10: bool, max_points: int | None):
+ 303:     xh = df["human_genes"].to_numpy(); xp = df["pig_genes"].to_numpy()
+ 304:     if max_points and len(xh) > max_points:
+ 305:         idx = np.random.RandomState(0).choice(len(xh), size=max_points, replace=False)
+ 306:         xh, xp = xh[idx], xp[idx]
+ 307:     if log10:
+ 308:         h = np.log10(xh + 1.0); p = np.log10(xp + 1.0); label = "Species score (human − pig) [log10 genes]"
+ 309:     else:
+ 310:         h = xh.astype(float); p = xp.astype(float); label = "Species score (human − pig) [genes]"
+ 311:     score = h - p
+ 312:     plt.figure(figsize=(7, 4)); plt.hist(score, bins=bins)
+ 313:     plt.xlabel(label); plt.ylabel("Cell count"); plt.title("Species score histogram")
+ 314:     plt.tight_layout(); plt.savefig(out_png, dpi=200); plt.close()
+ 315: 
+ 316: 
+ 317: def class_entropy_hist(df: pd.DataFrame, out_png: str, bins: int = 50):
+ 318:     if "entropy" not in df.columns: return
+ 319:     v = df["entropy"].astype(float).to_numpy(); v = v[np.isfinite(v)]
+ 320:     if v.size == 0: return
+ 321:     plt.figure(figsize=(7, 4)); plt.hist(v, bins=bins)
+ 322:     plt.xlabel("Class probability entropy"); plt.ylabel("Cell count")
+ 323:     plt.title("Uncertainty over (species|cell_type) probabilities")
+ 324:     plt.tight_layout(); plt.savefig(out_png, dpi=200); plt.close()
+ 325: 
+ 326: 
+ 327: def main():
+ 328:     ap = argparse.ArgumentParser(description="Species-mix analytics & plots (with class probs integration)")
+ 329:     ap.add_argument("--outdir", default="out", help="Where to write outputs")
+ 330:     ap.add_argument("--counts", default=None, help="Path to cell_species_counts.parquet/csv (or a dir containing it). If omitted, will look in --outdir.")
+ 331:     ap.add_argument("--h5ad", default=None, help="Annotated .h5ad (only needed to compute gene-level metrics if not in counts)")
+ 332:     ap.add_argument("--class-summary", default=None, help="Path to cell_class_summary.csv")
+ 333:     ap.add_argument("--class-probs",   default=None, help="Path to cell_class_probs.parquet")
+ 334:     ap.add_argument("--log10", action="store_true", help="Use log10 axes/score")
+ 335:     ap.add_argument("--plot-max-cells", type=int, default=100_000, help="Cap plotted points for speed")
+ 336:     ap.add_argument("--backed", action="store_true", help="Use backed='r' when opening h5ad (gene metrics only)")
+ 337:     ap.add_argument("--subset-cells-gene", type=int, default=None, help="If computing gene metrics from h5ad, subset to first N cells for speed/memory")
+ 338:     ap.add_argument("--debug", action="store_true", help="Print debug info")
+ 339:     ap.add_argument("--normalize-ids", action="store_true", help="Normalize cell IDs (split on ':' and take first token) for robust joins")
+ 340:     args = ap.parse_args()
+ 341:     os.makedirs(args.outdir, exist_ok=True)
+ 342:     counts_path = args.counts
+ 343:     if counts_path is None:
+ 344:         pqt = os.path.join(args.outdir, "cell_species_counts.parquet")
+ 345:         csv = os.path.join(args.outdir, "cell_species_counts.csv")
+ 346:         if os.path.exists(pqt): counts_path = pqt
+ 347:         elif os.path.exists(csv): counts_path = csv
+ 348:         else: raise FileNotFoundError("Could not find counts in --outdir. Specify --counts explicitly.")
+ 349:     df = read_counts(counts_path, debug=args.debug, outdir=args.outdir)
+ 350:     required = {"total_human_umis", "total_pig_umis"}
+ 351:     missing = required - set(df.columns)
+ 352:     if missing: raise ValueError(f"Counts file is missing required columns: {missing}")
+ 353:     have_gene_cols = {"human_genes", "pig_genes"}.issubset(df.columns)
+ 354:     merged_from_h5ad = False
+ 355:     if not have_gene_cols and args.h5ad:
+ 356:         adata = load_h5ad(args.h5ad, backed=args.backed, subset_cells=args.subset_cells_gene, debug=args.debug)
+ 357:         gdf = compute_species_gene_counts_from_h5ad(adata, debug=args.debug)
+ 358:         if args.normalize_ids:
+ 359:             df.index = _norm_ids(df.index); gdf.index = _norm_ids(gdf.index)
+ 360:         df = df.join(gdf, how="left"); merged_from_h5ad = True
+ 361:     if args.class_summary is not None and os.path.exists(args.class_summary):
+ 362:         cs = read_class_summary(args.class_summary, outdir=args.outdir, debug=args.debug)
+ 363:         if args.normalize_ids:
+ 364:             df.index = _norm_ids(df.index); cs.index = _norm_ids(cs.index)
+ 365:         df = df.join(cs, how="left")
+ 366:     if args.class_probs is not None and os.path.exists(args.class_probs):
+ 367:         cp = read_class_probs(args.class_probs, outdir=args.outdir, debug=args.debug)
+ 368:         # If desired, uncomment to join full matrix (can be large):
+ 369:         # if args.normalize_ids: cp.index = _norm_ids(cp.index)
+ 370:         # df = df.join(cp, how="left")
+ 371: 
+ 372:     nan_report_path = os.path.join(args.outdir, "analytics_nan_report.md")
+ 373:     with open(nan_report_path, "w", encoding="utf-8") as f:
+ 374:         f.write("# Analytics NaN Report\n\n")
+ 375:         f.write(f"- counts source: `{args.counts}`\n")
+ 376:         if args.h5ad: f.write(f"- h5ad source: `{args.h5ad}`\n")
+ 377:         if args.class_summary: f.write(f"- class summary: `{args.class_summary}`\n")
+ 378:         if args.class_probs: f.write(f"- class probs: `{args.class_probs}`\n")
+ 379:         f.write(f"- merged_from_h5ad: {merged_from_h5ad}\n\n")
+ 380:         core_nan = df[["total_human_umis", "total_pig_umis"]].isna().sum()
+ 381:         f.write("## NaNs in UMI columns\n\n"); f.write(core_nan.to_frame("n_nans").to_markdown() + "\n\n")
+ 382:         if {"human_genes", "pig_genes"}.issubset(df.columns):
+ 383:             gene_nan = df[["human_genes", "pig_genes"]].isna().sum()
+ 384:             f.write("## NaNs in gene columns\n\n"); f.write(gene_nan.to_frame("n_nans").to_markdown() + "\n\n")
+ 385:         if "best_label" in df.columns:
+ 386:             cls_nan = df[["best_label", "best_species", "best_cell_type", "entropy"]].isna().sum()
+ 387:             f.write("## NaNs in class-summary columns\n\n"); f.write(cls_nan.to_frame("n_nans").to_markdown() + "\n\n")
+ 388: 
+ 389:     have_gene_cols = {"human_genes", "pig_genes"}.issubset(df.columns) and not df[["human_genes", "pig_genes"]].dropna(how="all").empty
+ 390:     metrics_df = compute_metrics(df, has_gene_cols=have_gene_cols)
+ 391:     metrics_csv = os.path.join(args.outdir, "analytics_metrics.csv")
+ 392:     metrics_md = os.path.join(args.outdir, "analytics_metrics.md")
+ 393:     metrics_df.to_csv(metrics_csv, index=False); write_markdown_table(metrics_df, metrics_md)
+ 394: 
+ 395:     max_pts = args.plot_max_cells if (getattr(args, "plot_max_cells", None) and args.plot_max_cells > 0) else None
+ 396:     out_scatter = os.path.join(args.outdir, "human_vs_pig_umis_scatter.png")
+ 397:     scatter_human_vs_pig_umis(df, out_scatter, log10=getattr(args, "log10", False), max_points=max_pts)
+ 398:     if have_gene_cols:
+ 399:         if "total_genes" not in df.columns:
+ 400:             df["total_genes"] = (df["human_genes"].fillna(0) + df["pig_genes"].fillna(0)).astype(float)
+ 401:         out_hex = os.path.join(args.outdir, "human_pig_genes_hexbin.png")
+ 402:         hexbin_human_pig_genes(df, out_png=out_hex, log10=getattr(args, "log10", False), gridsize=75, max_points=max_pts, debug=getattr(args, "debug", False))
+ 403:         out_hist = os.path.join(args.outdir, "species_score_hist.png")
+ 404:         species_score_hist(df, out_hist, bins=100, log10=getattr(args, "log10", False), max_points=max_pts)
+ 405:     else:
+ 406:         debug_print(True, "[INFO] Skipping gene-level plots (human_genes/pig_genes not available; pass --h5ad to compute).")
+ 407: 
+ 408:     if "best_label" in df.columns:
+ 409:         bs = df["best_species"].value_counts(dropna=False).rename_axis("best_species").to_frame("n")
+ 410:         bs["frac"] = bs["n"] / max(1, len(df))
+ 411:         write_markdown_table(bs.reset_index(), os.path.join(args.outdir, "class_distribution_best_species.md"))
+ 412:         bc = df["best_cell_type"].value_counts(dropna=False).rename_axis("best_cell_type").to_frame("n")
+ 413:         bc["frac"] = bc["n"] / max(1, len(df))
+ 414:         write_markdown_table(bc.reset_index(), os.path.join(args.outdir, "class_distribution_best_cell_type.md"))
+ 415:         class_entropy_hist(df, os.path.join(args.outdir, "class_entropy_hist.png"))
+ 416: 
+ 417: 
+ 418: if __name__ == "__main__":
+ 419:     main()
